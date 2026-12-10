@@ -1,0 +1,24 @@
+# Miku Agent — cấu hình cá nhân. Copy thành config-project.yaml (đã gitignore) rồi sửa,
+# hoặc cấu hình trực tiếp trong app: giao diện lớn → ⚙ Cài đặt (lần đầu mở app sẽ tự hiện).
+# App đọc file ở: ~/Library/Application Support/dev.mikuagent.desktop/config-project.yaml
+# scripts/install.sh copy config-project.yaml của repo sang đó nếu ở đó chưa có file.
+
+# Miku gọi bạn là gì (anh / chị / sếp / bạn / tên riêng…)
+user_title: anh
+
+# Lệnh chạy Claude Code cho mỗi session; thêm cờ mặc định nếu muốn, ví dụ: claude --model opus
+claude_command: claude
+
+# Thư mục cho lựa chọn "Tự do" trong bộ chọn session
+workspace: ~/.miku-agent/workspace
+
+# Mỗi nhóm là một thư mục; các thư mục con bên trong hiện thành repo trong bộ chọn session.
+projects:
+  - key: work
+    name: WORK
+    root: ~/code/work
+    color: '#4f8cff'
+  - key: side
+    name: SIDE
+    root: ~/code/side-projects
+    color: '#ff8a3d'

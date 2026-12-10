@@ -1,0 +1,1867 @@
+use chrono::TimeZone;
+use crate::sessions::{self, AppState, ChatMsg, SessionInfo, Status};
+use crate::term::TermView;
+use crate::transcript::shorten;
+use eframe::egui::{
+    self, text::LayoutJob, Align, Color32, CornerRadius, FontId, Frame, Key, Layout, Margin, Modifiers, Pos2, Rect, RichText,
+    Sense, Stroke, TextFormat, TextureHandle, Vec2, ViewportCommand,
+};
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+pub const MIKU: Color32 = Color32::from_rgb(57, 197, 187);
+const RED: Color32 = Color32::from_rgb(255, 59, 92);
+const AMBER: Color32 = Color32::from_rgb(255, 176, 32);
+const BLUE: Color32 = Color32::from_rgb(79, 140, 255);
+const PURPLE: Color32 = Color32::from_rgb(176, 124, 255);
+const GREEN: Color32 = Color32::from_rgb(76, 210, 138);
+const GRAY: Color32 = Color32::from_rgb(138, 151, 166);
+const TEXT: Color32 = Color32::from_rgb(223, 232, 240);
+const MUTED: Color32 = Color32::from_rgb(135, 150, 166);
+const DIM: Color32 = Color32::from_rgb(95, 111, 128);
+const GLASS: Color32 = Color32::from_rgba_premultiplied(11, 16, 23, 242);
+
+pub const COMPACT: Vec2 = Vec2::new(450.0, 250.0);
+pub const EXPANDED: Vec2 = Vec2::new(600.0, 700.0);
+const KEYS: [(&str, &str); 7] = [("1", "1"), ("2", "2"), ("3", "3"), ("↑", "\x1b[A"), ("↓", "\x1b[B"), ("Enter", "\r"), ("Esc", "\x1b")];
+
+#[derive(Clone)]
+pub enum Cmd {
+    ToggleChat,
+    OpenPanel,
+    NewSession,
+    Quit,
+    ChangeAvatar,
+    ResetAvatar,
+    Scale(f32),
+    Recenter,
+    Sound,
+    Notify,
+    OpenSession(String),
+    OpenSettings,
+}
+
+pub type CmdQueue = Arc<Mutex<Vec<Cmd>>>;
+
+enum SessAction {
+    OpenChat,
+    OpenPanel,
+    Stop,
+    Rename(String),
+    Reveal,
+    CopyPath,
+    Close,
+}
+
+#[derive(Clone)]
+struct PickItem {
+    label: String,
+    sub: String,
+    path: Option<String>,
+    other: bool,
+}
+
+pub struct MikuApp {
+    pub state: Arc<AppState>,
+    pub cmds: CmdQueue,
+    avatar: Option<TextureHandle>,
+    chat_open: bool,
+    chat_id: Option<String>,
+    chat_cache: (String, u64, Vec<ChatMsg>),
+    open_tools: HashSet<String>,
+    input: String,
+    picker_open: bool,
+    picker_group: String,
+    picker_filter: String,
+    picker_sel: usize,
+    picker_stage: u8,
+    pending: Option<String>,
+    projects: Vec<(String, String, String, Color32, Vec<(String, String)>)>,
+    screen_forced: bool,
+    help: bool,
+    error: Option<(String, Instant)>,
+    close_armed: Option<Instant>,
+    hist: Option<usize>,
+    panel_open: bool,
+    panel_id: Option<String>,
+    term: TermView,
+    positioned: bool,
+    last_saved: Instant,
+    pub tray_title: Option<String>,
+    focus_input: bool,
+    menu_rename: Option<(String, String)>,
+    menu_confirm: Option<String>,
+    menu_action: Option<(String, SessAction)>,
+    bubble: (String, f64, String),
+    panel_settings: bool,
+    settings: crate::settings::SettingsUi,
+}
+
+fn status_color(s: &SessionInfo) -> Color32 {
+    match s.status {
+        Status::Starting | Status::Exited => GRAY,
+        Status::Idle => MIKU,
+        Status::Done if s.unseen => RED,
+        Status::Done => MIKU,
+        Status::Working => BLUE,
+        Status::NeedsInput => AMBER,
+    }
+}
+
+fn fmt_num(n: u64) -> String {
+    match n {
+        n if n >= 1_000_000 => format!("{:.2}M", n as f64 / 1e6),
+        n if n >= 10_000 => format!("{}k", n / 1000),
+        n if n >= 1000 => format!("{:.1}k", n as f64 / 1e3),
+        n => n.to_string(),
+    }
+}
+
+fn fmt_dur(ms: i64) -> String {
+    let s = (ms / 1000).max(0);
+    if s < 60 {
+        format!("{s}s")
+    } else if s < 3600 {
+        format!("{}m{:02}s", s / 60, s % 60)
+    } else {
+        format!("{}h{:02}m", s / 3600, (s / 60) % 60)
+    }
+}
+
+fn hm(ms: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(ms)
+        .map(|d| d.with_timezone(&chrono::Local).format("%H:%M").to_string())
+        .unwrap_or_default()
+}
+
+fn home(p: &str) -> String {
+    match dirs::home_dir() {
+        Some(h) => p.replacen(&*h.to_string_lossy(), "~", 1),
+        None => p.to_string(),
+    }
+}
+
+fn load_texture(ctx: &egui::Context, bytes: &[u8]) -> Option<TextureHandle> {
+    let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let size = [img.width() as usize, img.height() as usize];
+    let color = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
+    Some(ctx.load_texture("avatar", color, egui::TextureOptions::LINEAR))
+}
+
+fn inline_job(text: &str, size: f32, color: Color32) -> LayoutJob {
+    let mut job = LayoutJob::default();
+    let normal = TextFormat { font_id: FontId::proportional(size), color, ..Default::default() };
+    let code = TextFormat {
+        font_id: FontId::monospace(size - 1.0),
+        color: Color32::from_rgb(240, 200, 150),
+        background: Color32::from_white_alpha(14),
+        ..Default::default()
+    };
+    let bold = TextFormat { font_id: FontId::proportional(size), color: Color32::WHITE, ..Default::default() };
+    let mut rest = text;
+    while !rest.is_empty() {
+        let next_code = rest.find('`');
+        let next_bold = rest.find("**");
+        match (next_code, next_bold) {
+            (Some(c), b) if b.map(|b| c < b).unwrap_or(true) => {
+                job.append(&rest[..c], 0.0, normal.clone());
+                let after = &rest[c + 1..];
+                match after.find('`') {
+                    Some(e) => {
+                        job.append(&after[..e], 0.0, code.clone());
+                        rest = &after[e + 1..];
+                    }
+                    None => {
+                        job.append(&rest[c..], 0.0, normal.clone());
+                        rest = "";
+                    }
+                }
+            }
+            (_, Some(b)) => {
+                job.append(&rest[..b], 0.0, normal.clone());
+                let after = &rest[b + 2..];
+                match after.find("**") {
+                    Some(e) => {
+                        job.append(&after[..e], 0.0, bold.clone());
+                        rest = &after[e + 2..];
+                    }
+                    None => {
+                        job.append(&rest[b..], 0.0, normal.clone());
+                        rest = "";
+                    }
+                }
+            }
+            _ => {
+                job.append(rest, 0.0, normal.clone());
+                rest = "";
+            }
+        }
+    }
+    job
+}
+
+fn code_block(ui: &mut egui::Ui, text: &str, color: Color32) {
+    Frame::new()
+        .fill(Color32::from_black_alpha(110))
+        .corner_radius(5)
+        .inner_margin(Margin::symmetric(7, 5))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            egui::ScrollArea::horizontal().id_salt(text.len() ^ text.as_ptr() as usize).show(ui, |ui| {
+                ui.add(egui::Label::new(RichText::new(text).font(FontId::monospace(10.5)).color(color)).extend());
+            });
+        });
+}
+
+fn markdown(ui: &mut egui::Ui, text: &str) {
+    let mut in_code = false;
+    let mut code = String::new();
+    let mut para = String::new();
+    let flush = |ui: &mut egui::Ui, para: &mut String| {
+        if !para.trim().is_empty() {
+            ui.add(egui::Label::new(inline_job(para.trim_end(), 12.0, TEXT)).wrap());
+        }
+        para.clear();
+    };
+    for line in text.lines() {
+        if line.trim_start().starts_with("```") {
+            if in_code {
+                code_block(ui, code.trim_end(), Color32::from_rgb(212, 221, 230));
+                code.clear();
+            } else {
+                flush(ui, &mut para);
+            }
+            in_code = !in_code;
+            continue;
+        }
+        if in_code {
+            code.push_str(line);
+            code.push('\n');
+            continue;
+        }
+        let t = line.trim_start();
+        if t.starts_with('|') {
+            flush(ui, &mut para);
+            code_block(ui, line, MUTED);
+        } else if let Some(h) = t.strip_prefix("#").map(|h| h.trim_start_matches('#').trim()) {
+            flush(ui, &mut para);
+            ui.label(RichText::new(h).strong().color(Color32::WHITE).size(12.5));
+        } else if let Some(item) = t.strip_prefix("- ").or_else(|| t.strip_prefix("* ")) {
+            flush(ui, &mut para);
+            ui.add(egui::Label::new(inline_job(&format!("  • {item}"), 12.0, TEXT)).wrap());
+        } else if t.is_empty() {
+            flush(ui, &mut para);
+        } else {
+            para.push_str(line);
+            para.push('\n');
+        }
+    }
+    if in_code {
+        code_block(ui, code.trim_end(), Color32::from_rgb(212, 221, 230));
+    }
+    flush(ui, &mut para);
+}
+
+impl MikuApp {
+    pub fn new(state: Arc<AppState>, cmds: CmdQueue, ctx: &egui::Context) -> Self {
+        let mut app = Self {
+            state,
+            cmds,
+            avatar: None,
+            chat_open: false,
+            chat_id: None,
+            chat_cache: (String::new(), u64::MAX, Vec::new()),
+            open_tools: HashSet::new(),
+            input: String::new(),
+            picker_open: false,
+            picker_group: "recent".into(),
+            picker_filter: String::new(),
+            picker_sel: 0,
+            picker_stage: 0,
+            pending: None,
+            projects: Vec::new(),
+            screen_forced: false,
+            help: false,
+            error: None,
+            close_armed: None,
+            menu_rename: None,
+            menu_confirm: None,
+            menu_action: None,
+            bubble: (String::new(), 0.0, String::new()),
+            panel_settings: false,
+            settings: crate::settings::SettingsUi::new(),
+            hist: None,
+            panel_open: false,
+            panel_id: None,
+            term: TermView::new(),
+            positioned: false,
+            last_saved: Instant::now(),
+            tray_title: None,
+            focus_input: false,
+        };
+        app.reload_avatar(ctx);
+        if app.state.config.lock().unwrap().first_run {
+            app.open_settings(crate::settings::Tab::Projects);
+        }
+        let title = app.state.config.lock().unwrap().project.user_title.clone();
+        app.state.say(crate::mood::address("Chào anh! ⌘⇧M để chat với em nha ✨", &title), "info", None);
+        app
+    }
+
+    fn reload_avatar(&mut self, ctx: &egui::Context) {
+        let custom = self.state.config.lock().unwrap().avatar_path.clone();
+        let bytes = custom.and_then(|p| std::fs::read(p).ok());
+        self.avatar = bytes
+            .as_deref()
+            .and_then(|b| load_texture(ctx, b))
+            .or_else(|| load_texture(ctx, include_bytes!("../assets/miku.png")));
+    }
+
+    fn scale(&self) -> f32 {
+        self.state.config.lock().unwrap().avatar_scale as f32
+    }
+
+    fn err(&mut self, msg: impl Into<String>) {
+        self.error = Some((msg.into(), Instant::now()));
+    }
+
+    fn resize_window(&self, ctx: &egui::Context, size: Vec2) {
+        let size = size * self.scale();
+        let rect = ctx.input(|i| i.viewport().outer_rect);
+        ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
+        if let Some(r) = rect {
+            let pos = Pos2::new((r.max.x - size.x).max(0.0), (r.max.y - size.y).max(28.0));
+            ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos));
+        }
+    }
+
+    fn set_chat(&mut self, ctx: &egui::Context, open: bool) {
+        if open != self.chat_open {
+            self.chat_open = open;
+            self.resize_window(ctx, if open { EXPANDED } else { COMPACT });
+            if !open {
+                self.picker_open = false;
+                self.help = false;
+            }
+        }
+        if open {
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
+            crate::platform::activate();
+            let list = self.state.list();
+            if self.chat_id.as_ref().map(|id| !list.iter().any(|s| &s.id == id)).unwrap_or(true) {
+                self.chat_id = list.iter().find(|s| s.alert()).or(list.first()).map(|s| s.id.clone());
+            }
+            if list.is_empty() && !self.picker_open {
+                self.open_picker(None);
+            }
+            self.focus_input = true;
+        }
+    }
+
+    fn select(&mut self, id: &str) {
+        self.chat_id = Some(id.to_string());
+        self.picker_open = false;
+        self.pending = None;
+        self.hist = None;
+        self.focus_input = true;
+    }
+
+    fn open_picker(&mut self, text: Option<String>) {
+        if text.is_some() {
+            self.pending = text;
+        }
+        self.picker_open = true;
+        self.picker_filter.clear();
+        self.picker_sel = 0;
+        self.projects = crate::projects::list(&self.state);
+        let recent_empty = self.state.config.lock().unwrap().recent_dirs.is_empty();
+        if self.picker_group == "recent" && recent_empty {
+            self.picker_group = self.projects.first().map(|p| p.0.clone()).unwrap_or_else(|| "free".into());
+        }
+        self.picker_stage = 0;
+        self.picker_sel = self.group_keys().iter().position(|k| *k == self.picker_group).unwrap_or(0);
+        self.focus_input = true;
+    }
+
+    fn picker_items(&self) -> Vec<PickItem> {
+        let q = self.picker_filter.trim().to_lowercase();
+        let ok = |s: &str| q.is_empty() || s.to_lowercase().contains(&q);
+        match self.picker_group.as_str() {
+            "recent" => self
+                .state
+                .config
+                .lock()
+                .unwrap()
+                .recent_dirs
+                .iter()
+                .filter(|d| ok(d))
+                .map(|d| PickItem {
+                    label: d.rsplit('/').next().unwrap_or(d).to_string(),
+                    sub: home(d),
+                    path: Some(d.clone()),
+                    other: false,
+                })
+                .collect(),
+            "free" => vec![
+                PickItem { label: "💬 Workspace tự do".into(), sub: self.state.config.lock().unwrap().project.workspace.clone(), path: crate::projects::workspace(&self.state).ok(), other: false },
+                PickItem { label: "📁 Thư mục khác…".into(), sub: "⌘⇧O · chọn bằng Finder".into(), path: None, other: true },
+            ],
+            key => {
+                let Some(g) = self.projects.iter().find(|g| g.0 == key) else { return vec![] };
+                let mut v: Vec<PickItem> = g
+                    .4
+                    .iter()
+                    .filter(|(n, _)| ok(n))
+                    .map(|(n, p)| PickItem { label: n.clone(), sub: String::new(), path: Some(p.clone()), other: false })
+                    .collect();
+                if ok(&g.1) || ok("toàn bộ") {
+                    v.push(PickItem { label: format!("Toàn bộ {}", g.1), sub: home(&g.2), path: Some(g.2.clone()), other: false });
+                }
+                v
+            }
+        }
+    }
+
+    fn start_session(&mut self, cwd: String) {
+        match sessions::spawn(&self.state, cwd, None) {
+            Ok(id) => {
+                if let Some(text) = self.pending.take() {
+                    let _ = sessions::send_prompt(&self.state, &id, &text);
+                    self.input.clear();
+                }
+                self.select(&id);
+            }
+            Err(e) => self.err(e),
+        }
+    }
+
+    fn pick_other(&mut self) {
+        let dir = rfd::FileDialog::new().set_title("Chọn thư mục cho session Claude").pick_folder();
+        crate::platform::activate();
+        if let Some(d) = dir {
+            self.start_session(d.to_string_lossy().to_string());
+        }
+    }
+
+    fn send(&mut self) {
+        let text = self.input.trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        let Some(id) = self.chat_id.clone().filter(|id| self.state.list().iter().any(|s| &s.id == id)) else {
+            self.open_picker(Some(text));
+            return;
+        };
+        match sessions::send_prompt(&self.state, &id, &text) {
+            Ok(()) => {
+                self.input.clear();
+                self.hist = None;
+            }
+            Err(e) => self.err(e),
+        }
+    }
+
+    fn send_key(&self, data: &str) {
+        if let Some(id) = &self.chat_id {
+            let _ = sessions::write(&self.state, id, data.as_bytes());
+        }
+    }
+
+    fn open_settings(&mut self, tab: crate::settings::Tab) {
+        self.panel_open = true;
+        self.panel_settings = true;
+        self.settings.tab = tab;
+    }
+
+    fn group_keys(&self) -> Vec<String> {
+        let mut keys = Vec::new();
+        if !self.state.config.lock().unwrap().recent_dirs.is_empty() {
+            keys.push("recent".to_string());
+        }
+        keys.extend(self.projects.iter().map(|p| p.0.clone()));
+        keys.push("free".into());
+        keys
+    }
+
+    fn group_label(&self, key: &str) -> (String, String, Color32) {
+        match key {
+            "recent" => {
+                let n = self.state.config.lock().unwrap().recent_dirs.len();
+                ("🕘 Gần đây".into(), format!("{n} thư mục mở gần nhất"), TEXT)
+            }
+            "free" => ("💬 Tự do".into(), "workspace riêng hoặc chọn thư mục bất kỳ".into(), MIKU),
+            "settings" => ("⚙ Cấu hình dự án…".into(), "thêm / sửa nhóm dự án trong giao diện lớn".into(), MUTED),
+            k => match self.projects.iter().find(|g| g.0 == k) {
+                Some(g) => (g.1.clone(), format!("{} repo · {}", g.4.len(), home(&g.2)), g.3),
+                None => (k.to_string(), String::new(), TEXT),
+            },
+        }
+    }
+
+    fn picker_rows(&self) -> Vec<(String, String, Color32, Result<String, PickItem>)> {
+        let q = self.picker_filter.trim().to_lowercase();
+        if self.picker_stage == 1 {
+            let color = self.group_label(&self.picker_group).2;
+            return self.picker_items().into_iter().map(|it| (it.label.clone(), it.sub.clone(), color, Err(it))).collect();
+        }
+        if q.is_empty() {
+            let mut keys = self.group_keys();
+            keys.push("settings".into());
+            return keys
+                .into_iter()
+                .map(|k| {
+                    let (l, sub, c) = self.group_label(&k);
+                    (l, sub, c, Ok(k))
+                })
+                .collect();
+        }
+        let mut rows = Vec::new();
+        let mut seen = HashSet::new();
+        for g in &self.projects {
+            for (n, p) in &g.4 {
+                if n.to_lowercase().contains(&q) && seen.insert(p.clone()) {
+                    let it = PickItem { label: n.clone(), sub: g.1.clone(), path: Some(p.clone()), other: false };
+                    rows.push((n.clone(), g.1.clone(), g.3, Err(it)));
+                }
+            }
+        }
+        for d in self.state.config.lock().unwrap().recent_dirs.iter() {
+            if d.to_lowercase().contains(&q) && seen.insert(d.clone()) {
+                let name = d.rsplit('/').next().unwrap_or(d).to_string();
+                let it = PickItem { label: name.clone(), sub: home(d), path: Some(d.clone()), other: false };
+                rows.push((name, home(d), TEXT, Err(it)));
+            }
+        }
+        rows
+    }
+
+    fn picker_back(&mut self) {
+        self.picker_stage = 0;
+        self.picker_filter.clear();
+        self.picker_sel = self.group_keys().iter().position(|k| *k == self.picker_group).unwrap_or(0);
+        self.focus_input = true;
+    }
+
+    fn picker_activate(&mut self, row: Result<String, PickItem>) {
+        match row {
+            Ok(key) if key == "settings" => self.open_settings(crate::settings::Tab::Projects),
+            Ok(key) => {
+                self.picker_group = key;
+                self.picker_stage = 1;
+                self.picker_sel = 0;
+                self.picker_filter.clear();
+                self.focus_input = true;
+            }
+            Err(it) => {
+                if it.other {
+                    self.pick_other();
+                } else if let Some(p) = it.path {
+                    self.start_session(p);
+                }
+            }
+        }
+    }
+
+    fn handle_cmds(&mut self, ctx: &egui::Context) {
+        let cmds: Vec<Cmd> = std::mem::take(&mut *self.cmds.lock().unwrap());
+        for c in cmds {
+            match c {
+                Cmd::ToggleChat => {
+                    let focused = ctx.input(|i| i.viewport().focused.unwrap_or(false));
+                    self.set_chat(ctx, !(self.chat_open && focused));
+                }
+                Cmd::OpenPanel => {
+                    self.panel_open = !self.panel_open;
+                    if self.panel_open {
+                        crate::platform::activate();
+                    }
+                }
+                Cmd::NewSession => {
+                    self.set_chat(ctx, true);
+                    self.open_picker(None);
+                }
+                Cmd::Quit => {
+                    sessions::kill_all(&self.state);
+                    self.state.save_config();
+                    std::process::exit(0);
+                }
+                Cmd::ChangeAvatar => {
+                    if let Some(p) = rfd::FileDialog::new().add_filter("Ảnh", &["png", "jpg", "jpeg"]).pick_file() {
+                        self.state.config.lock().unwrap().avatar_path = Some(p.to_string_lossy().to_string());
+                        self.state.save_config();
+                        self.reload_avatar(ctx);
+                    }
+                }
+                Cmd::ResetAvatar => {
+                    self.state.config.lock().unwrap().avatar_path = None;
+                    self.state.save_config();
+                    self.reload_avatar(ctx);
+                }
+                Cmd::Scale(s) => {
+                    self.state.config.lock().unwrap().avatar_scale = s as f64;
+                    self.state.save_config();
+                    ctx.set_zoom_factor(s);
+                    self.resize_window(ctx, if self.chat_open { EXPANDED } else { COMPACT });
+                }
+                Cmd::Recenter => {
+                    if let Some(m) = ctx.input(|i| i.viewport().monitor_size) {
+                        let size = if self.chat_open { EXPANDED } else { COMPACT } * self.scale();
+                        ctx.send_viewport_cmd(ViewportCommand::OuterPosition(Pos2::new(m.x - size.x - 24.0, m.y - size.y - 90.0)));
+                    }
+                }
+                Cmd::OpenSettings => self.open_settings(crate::settings::Tab::Projects),
+                Cmd::OpenSession(id) => {
+                    if self.state.list().iter().any(|s| s.id == id) {
+                        self.set_chat(ctx, true);
+                        self.select(&id);
+                        self.state.mark_seen(&id);
+                    }
+                }
+                Cmd::Sound => {
+                    let mut c = self.state.config.lock().unwrap();
+                    c.sound = !c.sound;
+                    drop(c);
+                    self.state.save_config();
+                }
+                Cmd::Notify => {
+                    let mut c = self.state.config.lock().unwrap();
+                    c.notify = !c.notify;
+                    drop(c);
+                    self.state.save_config();
+                }
+            }
+        }
+    }
+
+    fn handle_position(&mut self, ctx: &egui::Context) {
+        let (rect, monitor) = ctx.input(|i| (i.viewport().outer_rect, i.viewport().monitor_size));
+        if !self.positioned {
+            if let Some(m) = monitor {
+                let (right, bottom) = {
+                    let c = self.state.config.lock().unwrap();
+                    (c.avatar_right.map(|v| v as f32), c.avatar_bottom.map(|v| v as f32))
+                };
+                let size = COMPACT * self.scale();
+                let right = right.unwrap_or(m.x - 24.0).min(m.x);
+                let bottom = bottom.unwrap_or(m.y - 90.0).min(m.y);
+                ctx.send_viewport_cmd(ViewportCommand::OuterPosition(Pos2::new(right - size.x, (bottom - size.y).max(28.0))));
+                self.positioned = true;
+            }
+            return;
+        }
+        if let Some(r) = rect {
+            let mut c = self.state.config.lock().unwrap();
+            let changed = c.avatar_right != Some(r.max.x as f64) || c.avatar_bottom != Some(r.max.y as f64);
+            if changed {
+                c.avatar_right = Some(r.max.x as f64);
+                c.avatar_bottom = Some(r.max.y as f64);
+                if self.last_saved.elapsed().as_secs() > 5 {
+                    c.save(&self.state.config_path);
+                    self.last_saved = Instant::now();
+                }
+            }
+        }
+    }
+
+    fn shortcuts(&mut self, ctx: &egui::Context) {
+        if !self.chat_open {
+            return;
+        }
+        let cmd = Modifiers::COMMAND;
+        let cmd_shift = Modifiers::COMMAND | Modifiers::SHIFT;
+        let alt = Modifiers::ALT;
+        let consume = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_key(m, k));
+        if self.help && ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { pressed: true, .. }))) {
+            self.help = false;
+            return;
+        }
+        if consume(cmd, Key::Slash) {
+            self.help = true;
+        }
+        let picker_shown = self.picker_open || self.state.list().is_empty();
+        if picker_shown && self.picker_stage == 1 && consume(Modifiers::NONE, Key::Escape) {
+            self.picker_back();
+        }
+        if consume(Modifiers::NONE, Key::Escape) {
+            if self.picker_open && !self.state.list().is_empty() {
+                self.picker_open = false;
+                self.pending = None;
+            } else if self.screen_forced {
+                self.screen_forced = false;
+            } else {
+                self.set_chat(ctx, false);
+            }
+        }
+        if consume(cmd, Key::N) {
+            if self.picker_open && !self.state.list().is_empty() {
+                self.picker_open = false;
+            } else {
+                let t = Some(self.input.trim().to_string()).filter(|t| !t.is_empty());
+                self.open_picker(t);
+            }
+        }
+        let list = self.state.list();
+        for (n, k) in [(1, Key::Num1), (2, Key::Num2), (3, Key::Num3), (4, Key::Num4), (5, Key::Num5), (6, Key::Num6), (7, Key::Num7), (8, Key::Num8), (9, Key::Num9)] {
+            if consume(cmd, k) {
+                if let Some(s) = list.iter().find(|s| s.slot == n) {
+                    self.select(&s.id.clone());
+                }
+            }
+            if consume(alt, k) {
+                self.send_key(&n.to_string());
+            }
+        }
+        for (k, d) in [(Key::OpenBracket, -1i32), (Key::CloseBracket, 1)] {
+            if consume(cmd, k) && !list.is_empty() {
+                let i = list.iter().position(|s| Some(&s.id) == self.chat_id.as_ref()).unwrap_or(0) as i32;
+                let id = list[((i + d).rem_euclid(list.len() as i32)) as usize].id.clone();
+                self.select(&id);
+            }
+        }
+        if consume(cmd, Key::Period) {
+            self.send_key("\x1b");
+        }
+        if !self.picker_open {
+            if consume(alt, Key::ArrowUp) {
+                self.send_key("\x1b[A");
+            }
+            if consume(alt, Key::ArrowDown) {
+                self.send_key("\x1b[B");
+            }
+            if consume(alt, Key::Enter) {
+                self.send_key("\r");
+            }
+        }
+        if consume(cmd, Key::T) {
+            self.screen_forced = !self.screen_forced;
+        }
+        if consume(cmd, Key::E) {
+            if let Some(t) = self.chat_cache.2.iter().rev().find_map(|m| m.tool.as_ref().filter(|t| t.kind != "todo")) {
+                if !self.open_tools.remove(&t.id) {
+                    self.open_tools.insert(t.id.clone());
+                }
+            }
+        }
+        if consume(cmd, Key::O) {
+            self.panel_open = true;
+            self.panel_id = self.chat_id.clone();
+        }
+        if consume(cmd_shift, Key::O) {
+            self.pick_other();
+        }
+        if consume(cmd_shift, Key::W) {
+            if let Some(s) = list.iter().find(|s| Some(&s.id) == self.chat_id.as_ref()) {
+                if self.close_armed.map(|t| t.elapsed().as_millis() < 2500).unwrap_or(false) {
+                    sessions::close(&self.state, &s.id);
+                    self.close_armed = None;
+                    self.error = None;
+                } else {
+                    self.close_armed = Some(Instant::now());
+                    self.err(format!("Nhấn ⌘⇧W lần nữa để đóng session #{} {}", s.slot, s.name));
+                }
+            }
+        }
+    }
+
+    /* ---------------- drawing: avatar + card ---------------- */
+    fn session_menu(&mut self, r: &egui::Response, s: &SessionInfo) {
+        let mut act = None;
+        let shown = egui::Popup::context_menu(r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+            ui.set_min_width(210.0);
+            ui.label(RichText::new(format!("#{} {}", s.slot, s.name)).strong().size(11.5).color(MIKU));
+            ui.add(egui::Label::new(RichText::new(home(&s.cwd)).size(10.0).color(DIM)).truncate());
+            ui.separator();
+            if ui.button("💬 Mở chat").clicked() {
+                act = Some(SessAction::OpenChat);
+            }
+            if ui.button("⤢ Mở giao diện lớn").clicked() {
+                act = Some(SessAction::OpenPanel);
+            }
+            if ui.add_enabled(s.status == Status::Working, egui::Button::new("⏹ Dừng (Esc)")).clicked() {
+                act = Some(SessAction::Stop);
+            }
+            match &mut self.menu_rename {
+                Some((id, buf)) if *id == s.id => {
+                    let te = ui.add(egui::TextEdit::singleline(buf).hint_text("Tên session").desired_width(f32::INFINITY));
+                    if !te.has_focus() && !te.lost_focus() {
+                        te.request_focus();
+                    }
+                    if te.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                        act = Some(SessAction::Rename(buf.clone()));
+                    }
+                }
+                _ => {
+                    if ui.button("✎ Đổi tên…").clicked() {
+                        self.menu_rename = Some((s.id.clone(), s.name.clone()));
+                        self.menu_confirm = None;
+                    }
+                }
+            }
+            if ui.button("📂 Mở thư mục trong Finder").clicked() {
+                act = Some(SessAction::Reveal);
+            }
+            if ui.button("⧉ Copy đường dẫn").clicked() {
+                act = Some(SessAction::CopyPath);
+            }
+            ui.separator();
+            let busy = matches!(s.status, Status::Working | Status::NeedsInput);
+            let armed = self.menu_confirm.as_deref() == Some(s.id.as_str());
+            let label = if armed { "✕ Bấm lần nữa để đóng (Claude đang chạy)" } else { "✕ Đóng session" };
+            if ui.button(RichText::new(label).color(RED)).clicked() {
+                if busy && !armed {
+                    self.menu_confirm = Some(s.id.clone());
+                } else {
+                    act = Some(SessAction::Close);
+                }
+            }
+            if act.is_some() {
+                ui.close();
+            }
+        });
+        if shown.is_none() {
+            if self.menu_rename.as_ref().map(|(id, _)| *id == s.id).unwrap_or(false) {
+                self.menu_rename = None;
+            }
+            if self.menu_confirm.as_deref() == Some(s.id.as_str()) {
+                self.menu_confirm = None;
+            }
+        }
+        if let Some(a) = act {
+            self.menu_rename = None;
+            self.menu_confirm = None;
+            self.menu_action = Some((s.id.clone(), a));
+        }
+    }
+
+    fn apply_menu_action(&mut self, ctx: &egui::Context) {
+        let Some((id, act)) = self.menu_action.take() else { return };
+        match act {
+            SessAction::OpenChat => {
+                self.set_chat(ctx, true);
+                self.select(&id);
+            }
+            SessAction::OpenPanel => {
+                self.panel_open = true;
+                self.panel_id = Some(id.clone());
+                self.state.mark_seen(&id);
+            }
+            SessAction::Stop => {
+                let _ = sessions::write(&self.state, &id, b"\x1b");
+            }
+            SessAction::Rename(name) => self.state.rename(&id, &name),
+            SessAction::Reveal => {
+                if let Some(s) = self.state.list().into_iter().find(|s| s.id == id) {
+                    if let Err(e) = std::process::Command::new("open").arg(&s.cwd).spawn() {
+                        self.err(format!("Không mở được thư mục: {e}"));
+                    }
+                }
+            }
+            SessAction::CopyPath => {
+                if let Some(s) = self.state.list().into_iter().find(|s| s.id == id) {
+                    ctx.copy_text(s.cwd);
+                }
+            }
+            SessAction::Close => {
+                sessions::close(&self.state, &id);
+                if self.chat_id.as_deref() == Some(id.as_str()) {
+                    self.chat_id = self.state.list().first().map(|s| s.id.clone());
+                }
+            }
+        }
+    }
+
+    fn draw_bottom(&mut self, ui: &mut egui::Ui, list: &[SessionInfo]) {
+        let ctx = ui.ctx().clone();
+        let full = ui.max_rect();
+        let row = Rect::from_min_max(Pos2::new(full.min.x, full.max.y - 246.0), full.max);
+        let fig = Rect::from_min_max(Pos2::new(row.max.x - 190.0, row.min.y), row.max);
+        let card_rect = Rect::from_min_max(Pos2::new(fig.min.x - 254.0, row.min.y + 4.0), Pos2::new(fig.min.x - 2.0, row.max.y - 12.0));
+
+        let alerts = list.iter().filter(|s| s.alert()).count();
+        let working = list.iter().any(|s| s.status == Status::Working);
+        let t = ctx.input(|i| i.time) as f32;
+        let mut offset = 0.0;
+        let mut angle = 0.0;
+        if alerts > 0 {
+            angle = (t * 7.0).sin() * 0.05 * ((t * 0.6).sin().max(0.0));
+            ctx.request_repaint_after(std::time::Duration::from_millis(33));
+        } else if working {
+            offset = -((t * 5.5).sin().abs()) * 8.0;
+            ctx.request_repaint_after(std::time::Duration::from_millis(33));
+        }
+
+        let img_area = Rect::from_min_max(fig.min + Vec2::new(0.0, 6.0), fig.max - Vec2::new(0.0, 26.0));
+        let mut head = Pos2::new(img_area.center().x, img_area.min.y + 70.0);
+        if let Some(tex) = &self.avatar {
+            let ts = tex.resolution_vec2();
+            let s = (img_area.width() / ts.x).min(img_area.height() / ts.y);
+            let size = ts * s;
+            let r = Rect::from_min_size(Pos2::new(img_area.center().x - size.x / 2.0, img_area.max.y - size.y + offset), size);
+            egui::Image::new(tex).rotate(angle, Vec2::splat(0.5)).paint_at(ui, r);
+            head = Pos2::new(r.center().x, r.min.y - offset);
+        }
+        let resp = ui.interact(img_area, egui::Id::unique("figure"), Sense::click_and_drag());
+        if resp.drag_started() {
+            ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+        } else if resp.clicked() {
+            if let Some(a) = list.iter().find(|s| s.alert()) {
+                let id = a.id.clone();
+                self.set_chat(&ctx, true);
+                self.select(&id);
+            } else {
+                let open = !self.chat_open;
+                self.set_chat(&ctx, open);
+            }
+        }
+        self.draw_bubble(ui, list, fig, head);
+        self.draw_plan(ui, fig);
+        let p = ui.painter();
+        if alerts > 0 {
+            let all_amber = list.iter().filter(|s| s.alert()).all(|s| s.status == Status::NeedsInput);
+            let c = Pos2::new(img_area.max.x - 34.0, img_area.min.y + 16.0);
+            p.circle(c, 11.0, if all_amber { AMBER } else { RED }, Stroke::new(2.0, Color32::WHITE));
+            p.text(c, egui::Align2::CENTER_CENTER, alerts.to_string(), FontId::proportional(12.0), Color32::WHITE);
+        }
+        const MAX_CHIPS: usize = 6;
+        let overflow = list.len() > MAX_CHIPS;
+        let shown_n = if overflow { MAX_CHIPS - 1 } else { list.len() };
+        let n = (shown_n + overflow as usize) as f32;
+        if overflow {
+            let c = Pos2::new(fig.center().x + (shown_n as f32 - (n - 1.0) / 2.0) * 26.0, fig.max.y - 13.0);
+            let rest = &list[shown_n..];
+            let color = if rest.iter().any(|s| s.alert()) { RED } else { GRAY };
+            p.circle(c, 10.0, color, Stroke::new(2.0, Color32::WHITE));
+            p.text(c, egui::Align2::CENTER_CENTER, format!("+{}", rest.len()), FontId::proportional(9.5), Color32::WHITE);
+            let r = ui.interact(Rect::from_center_size(c, Vec2::splat(20.0)), egui::Id::unique("chip-more"), Sense::click());
+            if r.clicked() {
+                self.panel_open = true;
+                self.panel_id = rest.iter().find(|s| s.alert()).or(rest.first()).map(|s| s.id.clone());
+            }
+            let tip: Vec<String> = rest.iter().map(|s| format!("#{} {} — {}", s.slot, s.name, s.status.label())).collect();
+            r.on_hover_text(format!("{}\nClick: mở giao diện lớn", tip.join("\n")));
+        }
+        for (i, s) in list.iter().take(shown_n).enumerate() {
+            let c = Pos2::new(fig.center().x + (i as f32 - (n - 1.0) / 2.0) * 26.0, fig.max.y - 13.0);
+            let sel = self.chat_open && Some(&s.id) == self.chat_id.as_ref();
+            p.circle(c, 10.0, status_color(s), Stroke::new(2.0, if sel { MIKU } else { Color32::WHITE }));
+            p.text(c, egui::Align2::CENTER_CENTER, s.slot.to_string(), FontId::proportional(10.5), Color32::WHITE);
+            let r = ui.interact(Rect::from_center_size(c, Vec2::splat(20.0)), egui::Id::unique(("chip", i)), Sense::click());
+            if r.clicked() {
+                let id = s.id.clone();
+                self.set_chat(&ctx, true);
+                self.select(&id);
+            }
+            self.session_menu(&r, s);
+            r.on_hover_text(format!("#{} {} — {} · chuột phải: tuỳ chọn", s.slot, s.name, s.status.label()));
+        }
+
+        let mut card = ui.new_child(egui::UiBuilder::new().max_rect(card_rect).layout(Layout::bottom_up(Align::Min)));
+        Frame::new()
+            .fill(GLASS)
+            .stroke(Stroke::new(1.0, MIKU.gamma_multiply(0.3)))
+            .corner_radius(10)
+            .inner_margin(Margin::symmetric(8, 6))
+            .show(&mut card, |ui| {
+                ui.set_width(card_rect.width() - 18.0);
+                ui.with_layout(Layout::top_down(Align::Min), |ui| self.draw_card(ui, list));
+            });
+    }
+
+    fn draw_bubble(&mut self, ui: &mut egui::Ui, list: &[SessionInfo], fig: Rect, head: Pos2) {
+        use chrono::Timelike;
+        let ctx = ui.ctx().clone();
+        let t = ctx.input(|i| i.time);
+        let title = self.state.config.lock().unwrap().project.user_title.clone();
+        let line = crate::mood::compose(list, sessions::now_ms(), chrono::Local::now().hour(), &title);
+        let key = format!("{:?}{:?}", line.mood, line.target);
+        if line.text != self.bubble.0 {
+            let start = if key == self.bubble.2 && !self.bubble.0.is_empty() { self.bubble.1.min(t - 10.0) } else { t };
+            self.bubble = (line.text.clone(), start, key);
+        }
+        let age = (t - self.bubble.1) as f32;
+        let total = line.text.chars().count();
+        let typed = ((age * 45.0) as usize).min(total);
+        if typed < total || age < 0.3 {
+            ctx.request_repaint_after(std::time::Duration::from_millis(30));
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_secs(5));
+        }
+        let accent = match line.mood {
+            crate::mood::Mood::Busy => BLUE,
+            crate::mood::Mood::Waiting => AMBER,
+            crate::mood::Mood::Happy => GREEN,
+            crate::mood::Mood::Sleepy => PURPLE,
+            crate::mood::Mood::Chill => MIKU,
+        };
+
+        let top = fig.min.y + 2.0;
+        let bottom = (head.y - 8.0).max(top + 26.0);
+        let max_w = fig.width() - 8.0;
+        let pad = Vec2::new(8.0, 5.0);
+        let font = FontId::proportional(10.5);
+        let row_h = ui.fonts_mut(|f| f.row_height(&font));
+        let rows = (((bottom - top - pad.y * 2.0) / row_h).floor() as usize).clamp(1, 4);
+        let layout = |text: String| {
+            let mut job = LayoutJob::simple(text, font.clone(), TEXT, max_w - pad.x * 2.0);
+            job.wrap.max_rows = rows;
+            ui.painter().layout_job(job)
+        };
+        let full = layout(line.text.clone());
+        let shown = layout(line.text.chars().take(typed.max(1)).collect());
+        let size = full.size() + pad * 2.0;
+        let cx = head.x.clamp(fig.min.x + 4.0 + size.x / 2.0, fig.max.x - 4.0 - size.x / 2.0);
+        let rect = Rect::from_min_size(Pos2::new(cx - size.x / 2.0, bottom - size.y), size);
+
+        let alpha = (age / 0.3).clamp(0.0, 1.0);
+        let mut p = ui.painter().clone();
+        p.set_opacity(alpha);
+        let lift = (1.0 - alpha) * 6.0;
+        let rect = rect.translate(Vec2::new(0.0, lift));
+        let tail_x = head.x.clamp(rect.min.x + 12.0, rect.max.x - 12.0);
+        let stroke = Stroke::new(1.0, accent.gamma_multiply(0.7));
+        p.rect(rect, 10, GLASS, stroke, egui::StrokeKind::Inside);
+        p.add(egui::Shape::convex_polygon(
+            vec![Pos2::new(tail_x - 6.0, rect.max.y - 1.0), Pos2::new(tail_x + 6.0, rect.max.y - 1.0), Pos2::new(tail_x, rect.max.y + 6.0)],
+            GLASS,
+            Stroke::NONE,
+        ));
+        p.line_segment([Pos2::new(tail_x - 6.0, rect.max.y), Pos2::new(tail_x, rect.max.y + 6.0)], stroke);
+        p.line_segment([Pos2::new(tail_x, rect.max.y + 6.0), Pos2::new(tail_x + 6.0, rect.max.y)], stroke);
+        p.circle_filled(rect.left_top() + Vec2::new(6.0, 6.0), 2.5, accent);
+        p.galley(rect.min + pad, shown, TEXT);
+
+        let r = ui.interact(rect, egui::Id::unique("mood-bubble"), Sense::click());
+        if r.clicked() {
+            self.set_chat(&ctx, true);
+            if let Some(id) = &line.target {
+                self.select(id);
+            }
+        }
+        r.on_hover_text(&line.text);
+    }
+
+    fn draw_plan(&self, ui: &mut egui::Ui, fig: Rect) {
+        let plan = self.state.plan.lock().unwrap().clone();
+        let now = chrono::Local::now();
+        let now_s = now.timestamp();
+        let rows: [(&str, &str, Option<crate::plan::Limit>); 2] = [
+            ("5h", "Session hiện tại (5 giờ)", plan.as_ref().and_then(|p| p.five_hour)),
+            ("7d", "Cả tuần (7 ngày)", plan.as_ref().and_then(|p| p.seven_day)),
+        ];
+        let rect = Rect::from_min_size(Pos2::new(fig.min.x + 2.0, fig.max.y - 30.0 - 34.0), Vec2::new(82.0, 34.0));
+        let p = ui.painter();
+        p.rect(rect, 7, GLASS, Stroke::new(1.0, MIKU.gamma_multiply(0.3)), egui::StrokeKind::Inside);
+        let mut tip = Vec::new();
+        for (i, (short, long, lim)) in rows.iter().enumerate() {
+            let y = rect.min.y + 9.0 + i as f32 * 15.0;
+            let expired = lim.and_then(|l| l.resets_at).map(|r| r <= now_s).unwrap_or(false);
+            let pct = lim.map(|l| if expired { 0.0 } else { l.pct }).unwrap_or(0.0) as f32;
+            let color = match (lim.is_some(), pct) {
+                (false, _) => DIM,
+                (_, x) if x >= 90.0 => RED,
+                (_, x) if x >= 70.0 => AMBER,
+                _ => MIKU,
+            };
+            p.text(Pos2::new(rect.min.x + 6.0, y), egui::Align2::LEFT_CENTER, *short, FontId::proportional(9.0), MUTED);
+            let bar = Rect::from_min_size(Pos2::new(rect.min.x + 22.0, y - 2.0), Vec2::new(28.0, 4.0));
+            p.rect_filled(bar, 2, Color32::from_white_alpha(28));
+            if pct > 0.0 {
+                p.rect_filled(Rect::from_min_size(bar.min, Vec2::new(bar.width() * (pct / 100.0).min(1.0), bar.height())), 2, color);
+            }
+            let label = if lim.is_some() { format!("{:.0}%", pct) } else { "—".into() };
+            p.text(Pos2::new(rect.max.x - 6.0, y), egui::Align2::RIGHT_CENTER, label, FontId::proportional(10.0).clone(), color);
+            let line = match lim {
+                Some(l) => {
+                    let reset = l.resets_at.and_then(|r| chrono::Local.timestamp_opt(r, 0).single()).map(|r| {
+                        let left = (r.timestamp() - now_s).max(0);
+                        let when = if r.date_naive() == now.date_naive() { r.format("%H:%M").to_string() } else { r.format("%a %d/%m %H:%M").to_string() };
+                        format!(" · reset {when} (còn {}h{:02})", left / 3600, (left % 3600) / 60)
+                    });
+                    if expired { format!("{long}: đã reset") } else { format!("{long}: {:.0}%{}", l.pct, reset.unwrap_or_default()) }
+                }
+                None => format!("{long}: chưa có dữ liệu"),
+            };
+            tip.push(line);
+        }
+        match plan {
+            Some(pl) => tip.push(format!("Cập nhật {} trước · từ statusline Claude Code", fmt_dur(sessions::now_ms() - pl.updated_at))),
+            None => tip.push("Mở 1 session để Claude Code gửi số liệu usage về".into()),
+        }
+        ui.interact(rect, egui::Id::unique("plan-usage"), Sense::hover()).on_hover_text(tip.join("\n"));
+    }
+
+    fn draw_card(&mut self, ui: &mut egui::Ui, list: &[SessionInfo]) {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("MIKU").strong().size(9.5).color(MIKU));
+            if let Some(u) = self.state.usage.lock().unwrap().clone() {
+                let total = |t: &crate::usage::Tokens| t.input + t.output + t.cache_write;
+                let mut s = format!("hôm nay {}", fmt_num(total(&u.today)));
+                if let (Some(_), Some(end)) = (u.block_start, u.block_end) {
+                    s += &format!(" · 5h {} ↺{}", fmt_num(total(&u.block)), hm(end));
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(RichText::new(s).size(9.5).color(MUTED)).on_hover_text(format!(
+                        "in {} · out {} · cache+ {} · cache↺ {}\n{} message · {} session · {}/phút",
+                        fmt_num(u.today.input),
+                        fmt_num(u.today.output),
+                        fmt_num(u.today.cache_write),
+                        fmt_num(u.today.cache_read),
+                        u.today_messages,
+                        u.today_sessions,
+                        fmt_num(u.burn_per_min)
+                    ));
+                });
+            }
+        });
+        let say = self.state.say.lock().unwrap().clone();
+        if let Some(say) = say.filter(|s| s.at.elapsed().as_secs() < 8) {
+            let c = match say.kind {
+                "done" => RED,
+                "attention" => AMBER,
+                _ => MIKU,
+            };
+            let r = Frame::new()
+                .fill(c.gamma_multiply(0.15))
+                .corner_radius(5)
+                .inner_margin(Margin::symmetric(6, 3))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add(egui::Label::new(RichText::new(&say.text).size(10.5).color(TEXT)).wrap());
+                })
+                .response
+                .interact(Sense::click());
+            if r.clicked() {
+                let ctx = ui.ctx().clone();
+                self.set_chat(&ctx, true);
+                if let Some(id) = say.id {
+                    self.select(&id);
+                }
+            }
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+        }
+        if list.is_empty() {
+            ui.label(RichText::new("Chưa có session nào. Click Miku hoặc ⌘⇧M để chat.").size(10.5).color(MUTED));
+        }
+        let now = sessions::now_ms();
+        egui::ScrollArea::vertical().id_salt("card-list").max_height(140.0).auto_shrink([false, true]).show(ui, |ui| {
+        for s in list {
+            let sel = self.chat_open && Some(&s.id) == self.chat_id.as_ref();
+            let r = Frame::new()
+                .fill(if sel { MIKU.gamma_multiply(0.14) } else { Color32::TRANSPARENT })
+                .corner_radius(5)
+                .inner_margin(Margin::symmetric(4, 2))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let (dot, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
+                        ui.painter().circle_filled(dot.center(), 3.5, status_color(s));
+                        let mut st = s.status.label().to_string();
+                        if let (Status::Working, Some(t)) = (s.status, s.turn_started_at) {
+                            st += &format!(" {}", fmt_dur(now - t));
+                        }
+                        if let Some(c) = s.context_tokens {
+                            st += &format!(" · {}", fmt_num(c));
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(RichText::new(st).size(9.5).color(status_color(s)));
+                            ui.add(egui::Label::new(RichText::new(format!("#{} {}", s.slot, s.name)).size(10.5).strong().color(TEXT)).truncate());
+                        });
+                    });
+                    let mut job = LayoutJob::default();
+                    if s.status == Status::Working {
+                        if let Some(sk) = &s.skill {
+                            job.append(&format!("⚡{sk} "), 11.0, TextFormat { font_id: FontId::proportional(10.0), color: PURPLE, ..Default::default() });
+                        }
+                    }
+                    job.append(&shorten(&s.detail(), 120), if job.is_empty() { 11.0 } else { 0.0 }, TextFormat { font_id: FontId::proportional(10.0), color: MUTED, ..Default::default() });
+                    ui.add(egui::Label::new(job).truncate());
+                })
+                .response
+                .interact(Sense::click())
+                .on_hover_text(&s.cwd);
+            if r.clicked() {
+                let ctx = ui.ctx().clone();
+                let id = s.id.clone();
+                self.set_chat(&ctx, true);
+                self.select(&id);
+            }
+            self.session_menu(&r, s);
+        }
+        });
+        {
+            ui.add_space(3.0);
+            let b = egui::Button::new(RichText::new("＋ Session mới   ⌘⇧M → ⌘N").size(10.5).color(MIKU))
+                .fill(MIKU.gamma_multiply(0.12))
+                .stroke(Stroke::new(1.0, MIKU.gamma_multiply(0.35)))
+                .min_size(Vec2::new(ui.available_width(), 20.0));
+            if ui.add(b).clicked() {
+                let ctx = ui.ctx().clone();
+                self.set_chat(&ctx, true);
+                self.open_picker(None);
+            }
+        }
+    }
+
+    /* ---------------- drawing: chat ---------------- */
+    fn draw_chat(&mut self, ui: &mut egui::Ui, list: &[SessionInfo]) {
+        let cur = self.chat_id.as_ref().and_then(|id| list.iter().find(|s| &s.id == id)).cloned();
+        let show_picker = self.picker_open || list.is_empty();
+
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let tabs_w = (ui.available_width() - 190.0).max(80.0);
+            egui::ScrollArea::horizontal().id_salt("chat-tabs").max_width(tabs_w).auto_shrink([true, true]).show(ui, |ui| {
+            ui.horizontal(|ui| {
+            for s in list {
+                let sel = !show_picker && cur.as_ref().map(|c| c.id == s.id).unwrap_or(false);
+                let key = if s.slot <= 9 { format!("  ⌘{}", s.slot) } else { String::new() };
+                let txt = RichText::new(format!("● {}{key}", shorten(&s.name, 16))).size(10.5).color(if sel { TEXT } else { MUTED });
+                let b = egui::Button::new(txt)
+                    .fill(if sel { MIKU.gamma_multiply(0.18) } else { Color32::TRANSPARENT })
+                    .stroke(Stroke::new(1.0, if sel { MIKU } else { Color32::TRANSPARENT }));
+                let r = ui.add(b);
+                let dot = r.rect.left_center() + Vec2::new(9.0, 0.0);
+                ui.painter().circle_filled(dot, 3.5, status_color(s));
+                if r.clicked() {
+                    self.select(&s.id.clone());
+                }
+                if sel {
+                    r.scroll_to_me(None);
+                }
+                self.session_menu(&r, s);
+            }
+            });
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let ctx = ui.ctx().clone();
+                if ui.button("✕").on_hover_text("Thu gọn (Esc)").clicked() {
+                    self.set_chat(&ctx, false);
+                }
+                if ui.button("⤢").on_hover_text("Giao diện lớn (⌘O)").clicked() {
+                    self.panel_open = true;
+                    self.panel_id = self.chat_id.clone();
+                }
+                if ui.selectable_label(self.screen_forced, "▣").on_hover_text("Màn hình terminal (⌘T)").clicked() {
+                    self.screen_forced = !self.screen_forced;
+                }
+                if ui.add(egui::Button::new(RichText::new("＋ Mới ⌘N").color(MIKU).strong())).clicked() {
+                    if show_picker && !list.is_empty() {
+                        self.picker_open = false;
+                    } else {
+                        self.open_picker(None);
+                    }
+                }
+            });
+        });
+
+        let sub = if show_picker {
+            match &self.pending {
+                Some(p) => format!("Chọn dự án để gửi: “{}”", shorten(p, 70)),
+                None => "Chọn dự án cho session mới — gõ để lọc · ↑↓←→ chọn · ⏎ mở · Tab đổi nhóm · Esc huỷ".into(),
+            }
+        } else if let Some(s) = &cur {
+            let mut parts = vec![];
+            if let Some(t) = &s.title {
+                parts.push(t.clone());
+            }
+            parts.push(home(&s.cwd));
+            if let Some(c) = s.context_tokens {
+                parts.push(format!("ctx {}", fmt_num(c)));
+            }
+            if let Some(k) = &s.skill {
+                parts.push(format!("⚡ {k}"));
+            }
+            if let Some(t) = &s.todo {
+                parts.push(format!("📝 {t}"));
+            }
+            parts.join(" · ")
+        } else {
+            String::new()
+        };
+        ui.add(egui::Label::new(RichText::new(sub).size(9.5).color(MUTED)).truncate());
+        ui.separator();
+
+        let bottom_h = 74.0
+            + if !show_picker && cur.as_ref().map(|s| matches!(s.status, Status::Working | Status::Starting | Status::NeedsInput)).unwrap_or(false) { 20.0 } else { 0.0 }
+            + if self.screen_wanted(&cur, show_picker) { 200.0 } else { 0.0 };
+        let body_h = (ui.available_height() - bottom_h).max(80.0);
+
+        ui.allocate_ui(Vec2::new(ui.available_width(), body_h), |ui| {
+            ui.set_min_height(body_h);
+            if show_picker {
+                self.draw_picker(ui);
+            } else if let Some(s) = &cur {
+                self.draw_log(ui, s);
+            }
+        });
+
+        if let Some(s) = cur.as_ref().filter(|_| !show_picker) {
+            if matches!(s.status, Status::Working | Status::Starting | Status::NeedsInput) {
+                let mut parts = vec![s.detail()];
+                if let (Status::Working, Some(t)) = (s.status, s.turn_started_at) {
+                    parts.push(fmt_dur(sessions::now_ms() - t));
+                    if s.tool_count > 0 {
+                        parts.push(format!("{} tool", s.tool_count));
+                    }
+                    if let Some(k) = &s.skill {
+                        parts.push(format!("⚡{k}"));
+                    }
+                    parts.push("⌘. dừng".into());
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+                }
+                let t = ui.ctx().input(|i| i.time);
+                let spin = ["✻", "✶", "✳", "✢", "·", "✢", "✳", "✶"][((t * 8.0) as usize) % 8];
+                let (icon, c) = if s.status == Status::NeedsInput { ("◆", AMBER) } else { (spin, MIKU) };
+                ui.add(egui::Label::new(RichText::new(format!("{icon} {}", parts.join(" · "))).font(FontId::monospace(10.5)).color(c)).truncate());
+            }
+        }
+
+        if self.screen_wanted(&cur, show_picker) {
+            if let Some(s) = &cur {
+                let text = sessions::screen_text(&self.state, &s.id).unwrap_or_default();
+                let tail: Vec<&str> = text.lines().rev().take(40).collect::<Vec<_>>().into_iter().rev().collect();
+                Frame::new().fill(Color32::from_black_alpha(90)).corner_radius(5).inner_margin(Margin::same(5)).show(ui, |ui| {
+                    egui::ScrollArea::both().id_salt("screen").max_height(150.0).stick_to_bottom(true).show(ui, |ui| {
+                        ui.add(egui::Label::new(RichText::new(tail.join("\n")).font(FontId::monospace(9.0)).color(Color32::from_rgb(201, 212, 222))).extend());
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Trả lời Claude:").size(10.0).color(MUTED));
+                        for (label, data) in KEYS {
+                            let hint = match label {
+                                "Esc" => "⌘.".to_string(),
+                                "Enter" => "⌥⏎".into(),
+                                "↑" => "⌥↑".into(),
+                                "↓" => "⌥↓".into(),
+                                d => format!("⌥{d}"),
+                            };
+                            if ui.small_button(format!("{label} {hint}")).clicked() {
+                                self.send_key(data);
+                            }
+                        }
+                    });
+                });
+            }
+        }
+
+        if let Some((e, at)) = &self.error {
+            if at.elapsed().as_secs() < 5 {
+                ui.label(RichText::new(e).size(10.0).color(RED));
+            }
+        }
+        self.draw_input(ui, &cur, show_picker);
+    }
+
+    fn screen_wanted(&self, cur: &Option<SessionInfo>, show_picker: bool) -> bool {
+        !show_picker
+            && cur
+                .as_ref()
+                .map(|s| self.screen_forced || s.screen_prompt || matches!(s.status, Status::NeedsInput | Status::Starting))
+                .unwrap_or(false)
+    }
+
+    fn draw_input(&mut self, ui: &mut egui::Ui, cur: &Option<SessionInfo>, show_picker: bool) {
+        let id = egui::Id::unique("prompt");
+        let focused = ui.memory(|m| m.has_focus(id));
+        let menu_mode = self.input.is_empty() && self.screen_wanted(cur, show_picker) && cur.as_ref().map(|s| s.status != Status::Working || s.screen_prompt).unwrap_or(false);
+        if menu_mode {
+            for (k, seq) in [(Key::ArrowUp, "\x1b[A"), (Key::ArrowDown, "\x1b[B"), (Key::Enter, "\r")] {
+                if ui.input_mut(|i| i.consume_key(Modifiers::NONE, k)) {
+                    self.send_key(seq);
+                }
+            }
+        }
+        if focused && !show_picker && !menu_mode {
+            let enter = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
+            if enter {
+                self.send();
+            }
+            let empty_or_hist = self.input.is_empty() || self.hist.is_some();
+            if empty_or_hist {
+                let prompts: Vec<String> = self.chat_cache.2.iter().filter(|m| m.role == "user").map(|m| m.text.clone()).rev().collect();
+                if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp)) && !prompts.is_empty() {
+                    let n = self.hist.map(|h| (h + 1).min(prompts.len() - 1)).unwrap_or(0);
+                    self.hist = Some(n);
+                    self.input = prompts[n].clone();
+                }
+                if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown)) {
+                    match self.hist {
+                        Some(0) | None => {
+                            self.hist = None;
+                            self.input.clear();
+                        }
+                        Some(h) => {
+                            self.hist = Some(h - 1);
+                            self.input = prompts.get(h - 1).cloned().unwrap_or_default();
+                        }
+                    }
+                }
+            }
+        }
+        ui.horizontal(|ui| {
+            let hint = if menu_mode {
+                "↑↓ chọn trong menu Claude · ⏎ xác nhận · hoặc gõ để nhắn"
+            } else if cur.is_some() {
+                "Nhắn cho Claude…  ⏎ gửi · ⇧⏎ xuống dòng · ⌘/ phím tắt"
+            } else {
+                "Nhắn để mở session mới…"
+            };
+            let te = egui::TextEdit::multiline(&mut self.input)
+                .id(id)
+                .hint_text(hint)
+                .desired_rows(1)
+                .font(FontId::proportional(12.0))
+                .desired_width(ui.available_width() - 40.0);
+            let r = egui::ScrollArea::vertical().id_salt("input").max_height(120.0).show(ui, |ui| ui.add(te)).inner;
+            if r.changed() {
+                self.hist = None;
+            }
+            if self.focus_input && !show_picker {
+                r.request_focus();
+                self.focus_input = false;
+            }
+            let send = egui::Button::new(RichText::new("➤").color(Color32::from_rgb(6, 32, 30))).fill(MIKU).min_size(Vec2::new(32.0, 28.0));
+            if ui.add(send).clicked() {
+                self.send();
+            }
+        });
+    }
+
+    fn draw_picker(&mut self, ui: &mut egui::Ui) {
+        let rows = self.picker_rows();
+        let n = rows.len();
+        let (down, up, right, left, tab, stab, enter, back) = ui.input_mut(|i| {
+            (
+                i.consume_key(Modifiers::NONE, Key::ArrowDown),
+                i.consume_key(Modifiers::NONE, Key::ArrowUp),
+                i.consume_key(Modifiers::NONE, Key::ArrowRight),
+                i.consume_key(Modifiers::NONE, Key::ArrowLeft),
+                i.consume_key(Modifiers::NONE, Key::Tab),
+                i.consume_key(Modifiers::SHIFT, Key::Tab),
+                i.consume_key(Modifiers::NONE, Key::Enter),
+                self.picker_filter.is_empty() && i.key_pressed(Key::Backspace),
+            )
+        });
+        if n > 0 {
+            if down || tab {
+                self.picker_sel = (self.picker_sel + 1) % n;
+            }
+            if up || stab {
+                self.picker_sel = (self.picker_sel + n - 1) % n;
+            }
+        }
+        self.picker_sel = self.picker_sel.min(n.saturating_sub(1));
+        let filtering = !self.picker_filter.is_empty();
+        if enter || (right && self.picker_stage == 0 && !filtering) {
+            if let Some(row) = rows.get(self.picker_sel) {
+                self.picker_activate(row.3.clone());
+                return;
+            }
+        }
+        if self.picker_stage == 1 && ((left && !filtering) || back) {
+            self.picker_back();
+            return;
+        }
+
+        ui.horizontal(|ui| {
+            if self.picker_stage == 1 {
+                let (label, _, color) = self.group_label(&self.picker_group);
+                if ui.button(RichText::new("‹").strong()).on_hover_text("Quay lại (← / Esc)").clicked() {
+                    self.picker_back();
+                }
+                ui.label(RichText::new(label).strong().color(color));
+                ui.label(RichText::new("↑↓ chọn repo · ⏎ mở Claude · ← quay lại").size(10.0).color(DIM));
+            } else {
+                ui.label(RichText::new("Chọn dự án").strong().color(MIKU));
+                ui.label(RichText::new("↑↓ chọn · ⏎ vào · gõ để tìm mọi repo").size(10.0).color(DIM));
+            }
+        });
+        let fid = egui::Id::unique("pk-filter");
+        let hint = if self.picker_stage == 1 { "Gõ để lọc repo…" } else { "Gõ tên repo để tìm trong mọi dự án…" };
+        let r = ui.add(egui::TextEdit::singleline(&mut self.picker_filter).id(fid).hint_text(hint).desired_width(f32::INFINITY));
+        if r.changed() {
+            self.picker_sel = 0;
+        }
+        let nothing_focused = ui.memory(|m| m.focused().is_none());
+        if self.focus_input || nothing_focused {
+            r.request_focus();
+            self.focus_input = false;
+        }
+
+        let mut clicked = None;
+        egui::ScrollArea::vertical().id_salt("pk-list").auto_shrink([false, false]).show(ui, |ui| {
+            if rows.is_empty() {
+                ui.label(RichText::new("Không có gì khớp.").color(MUTED));
+            }
+            let w = ui.available_width();
+            for (j, (label, sub, color, _)) in rows.iter().enumerate() {
+                let sel = j == self.picker_sel;
+                let mut job = inline_job(label, 12.0, if sel { TEXT } else { *color });
+                if !sub.is_empty() {
+                    job.append(&format!("   {sub}"), 0.0, TextFormat { font_id: FontId::proportional(9.5), color: DIM, ..Default::default() });
+                }
+                job.wrap.max_width = w - 40.0;
+                job.wrap.max_rows = 1;
+                let b = egui::Button::new(job)
+                    .fill(if sel { color.gamma_multiply(0.2) } else { Color32::from_white_alpha(5) })
+                    .stroke(Stroke::new(1.0, if sel { *color } else { Color32::TRANSPARENT }))
+                    .min_size(Vec2::new(w, 26.0));
+                let r = ui.add(b);
+                if sel {
+                    let arrow = if self.picker_stage == 0 && !filtering { "›" } else { "⏎" };
+                    ui.painter().text(r.rect.right_center() - Vec2::new(10.0, 0.0), egui::Align2::RIGHT_CENTER, arrow, FontId::proportional(12.0), *color);
+                    r.scroll_to_me(None);
+                }
+                if r.hovered() && ui.input(|i| i.pointer.delta().length_sq() > 0.0) {
+                    self.picker_sel = j;
+                }
+                if r.clicked() {
+                    clicked = Some(j);
+                }
+            }
+        });
+        if let Some(j) = clicked {
+            if let Some(row) = rows.get(j) {
+                self.picker_activate(row.3.clone());
+            }
+        }
+    }
+
+    fn draw_log(&mut self, ui: &mut egui::Ui, s: &SessionInfo) {
+        let rev = self.state.chat_rev(&s.id);
+        if self.chat_cache.0 != s.id || self.chat_cache.1 != rev {
+            let (rev, msgs) = self.state.chat(&s.id);
+            self.chat_cache = (s.id.clone(), rev, msgs);
+        }
+        if s.unseen {
+            self.state.mark_seen(&s.id);
+        }
+        let msgs = self.chat_cache.2.clone();
+        egui::ScrollArea::vertical()
+            .id_salt(("log", &s.id))
+            .stick_to_bottom(true)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 5.0;
+                if msgs.is_empty() {
+                    ui.add_space(30.0);
+                    ui.vertical_centered(|ui| ui.label(RichText::new("Chưa có gì ở session này. Nhắn gì đó cho Claude nha~  (⌘/ phím tắt)").color(MUTED)));
+                }
+                for m in &msgs {
+                    self.draw_item(ui, m);
+                }
+            });
+    }
+
+    fn draw_item(&mut self, ui: &mut egui::Ui, m: &ChatMsg) {
+        let gutter = |ui: &mut egui::Ui, g: &str, c: Color32| {
+            ui.add_sized(Vec2::new(12.0, 14.0), egui::Label::new(RichText::new(g).font(FontId::monospace(11.0)).color(c)));
+        };
+        match (m.role, &m.tool) {
+            ("tool", Some(t)) => {
+                let open = self.open_tools.contains(&t.id);
+                let c = match t.status {
+                    "running" => BLUE,
+                    "error" => RED,
+                    _ => GREEN,
+                };
+                let (label, lc) = match t.kind {
+                    "skill" => ("⚡ Skill".to_string(), PURPLE),
+                    "agent" => ("Agent".to_string(), Color32::from_rgb(255, 154, 213)),
+                    "todo" => ("Todo".to_string(), AMBER),
+                    _ => (t.name.clone(), Color32::WHITE),
+                };
+                ui.horizontal_top(|ui| {
+                    gutter(ui, "●", c);
+                    ui.vertical(|ui| {
+                        let mut job = LayoutJob::default();
+                        job.append(&label, 0.0, TextFormat { font_id: FontId::monospace(10.5), color: lc, ..Default::default() });
+                        if !t.summary.is_empty() {
+                            job.append(&format!("({})", t.summary), 0.0, TextFormat { font_id: FontId::monospace(10.5), color: MUTED, ..Default::default() });
+                        }
+                        let lab = if open { egui::Label::new(job).wrap() } else { egui::Label::new(job).truncate() };
+                        if ui.add(lab.sense(Sense::click())).clicked() {
+                            if !self.open_tools.remove(&t.id) {
+                                self.open_tools.insert(t.id.clone());
+                            }
+                        }
+                        if t.kind == "todo" {
+                            if let Some(d) = &t.detail {
+                                ui.add(egui::Label::new(RichText::new(d).font(FontId::monospace(10.5)).color(TEXT)).wrap());
+                            }
+                            return;
+                        }
+                        if open {
+                            if let Some(d) = &t.detail {
+                                code_block(ui, d, Color32::from_rgb(212, 221, 230));
+                            }
+                        }
+                        let rc = if t.status == "error" { Color32::from_rgb(255, 128, 149) } else { DIM };
+                        match &t.result {
+                            Some(r) => {
+                                let shown: String = if open { r.clone() } else { r.lines().take(2).collect::<Vec<_>>().join("\n") };
+                                ui.add(egui::Label::new(RichText::new(format!("└ {shown}")).font(FontId::monospace(10.0)).color(rc)).wrap());
+                                if !open && t.result_lines > 2 {
+                                    ui.label(RichText::new(format!("  … +{} dòng (click)", t.result_lines - 2)).font(FontId::monospace(9.5)).color(DIM));
+                                }
+                            }
+                            None if t.status == "running" => {
+                                ui.label(RichText::new("└ đang chạy…").font(FontId::monospace(10.0)).color(DIM));
+                            }
+                            None => {}
+                        }
+                    });
+                });
+            }
+            ("user", _) => {
+                ui.horizontal_top(|ui| {
+                    gutter(ui, "›", MUTED);
+                    Frame::new().fill(Color32::from_white_alpha(14)).corner_radius(5).inner_margin(Margin::symmetric(7, 4)).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.add(egui::Label::new(RichText::new(&m.text).size(12.0).color(Color32::WHITE)).wrap());
+                    });
+                });
+            }
+            ("assistant", _) => {
+                ui.horizontal_top(|ui| {
+                    gutter(ui, "●", MIKU);
+                    ui.vertical(|ui| {
+                        ui.set_width(ui.available_width());
+                        markdown(ui, &m.text);
+                    });
+                });
+            }
+            _ => {
+                ui.horizontal_top(|ui| {
+                    gutter(ui, "!", AMBER);
+                    ui.add(egui::Label::new(RichText::new(&m.text).size(11.0).color(AMBER)).wrap());
+                });
+            }
+        }
+    }
+
+    fn draw_help(&mut self, ctx: &egui::Context) {
+        egui::Window::new("Phím tắt")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                let rows = [
+                    ("⌘⇧M", "bật/tắt chat (ở bất kỳ app nào)"),
+                    ("⌘N", "session mới (chọn dự án)"),
+                    ("⌘1 – ⌘4", "chuyển session"),
+                    ("⌘[  ⌘]", "session trước / sau"),
+                    ("⌘.", "gửi Esc (dừng Claude / huỷ hộp thoại)"),
+                    ("⌥1 ⌥2 ⌥3 ⌥↑ ⌥↓ ⌥⏎", "gửi phím vào terminal"),
+                    ("⌘T", "xem màn hình terminal"),
+                    ("⌘E", "mở/đóng chi tiết tool cuối"),
+                    ("⌘O", "giao diện lớn ở session này"),
+                    ("⌘⇧O", "mở session ở thư mục khác"),
+                    ("⌘⇧W ×2", "đóng session hiện tại"),
+                    ("↑ ↓", "(ô trống) lịch sử prompt"),
+                    ("Esc", "đóng picker / thu gọn chat"),
+                ];
+                egui::Grid::new("help").num_columns(2).spacing([12.0, 3.0]).show(ui, |ui| {
+                    for (k, v) in rows {
+                        ui.label(RichText::new(k).monospace().color(MIKU));
+                        ui.label(v);
+                        ui.end_row();
+                    }
+                });
+                ui.label(RichText::new("Nhấn phím bất kỳ để đóng").size(10.0).color(MUTED));
+            });
+    }
+
+    /* ---------------- big panel ---------------- */
+    fn draw_panel(&mut self, ctx: &egui::Context, list: &[SessionInfo]) {
+        if !self.panel_open {
+            return;
+        }
+        if self.panel_id.as_ref().map(|id| !list.iter().any(|s| &s.id == id)).unwrap_or(true) {
+            self.panel_id = list.first().map(|s| s.id.clone());
+        }
+        let builder = egui::ViewportBuilder::default().with_title("Miku Agent").with_inner_size([1120.0, 740.0]).with_min_inner_size([700.0, 420.0]);
+        let mut close = false;
+        let mut new_session = false;
+        ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("panel"), builder, |ui, _| {
+            if ui.ctx().input(|i| i.viewport().close_requested()) {
+                close = true;
+            }
+            if ui.ctx().input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::W)) {
+                close = true;
+            }
+            for (n, k) in [(1, Key::Num1), (2, Key::Num2), (3, Key::Num3), (4, Key::Num4), (5, Key::Num5), (6, Key::Num6), (7, Key::Num7), (8, Key::Num8), (9, Key::Num9)] {
+                if ui.ctx().input_mut(|i| i.consume_key(Modifiers::COMMAND, k)) {
+                    if let Some(s) = list.iter().find(|s| s.slot == n) {
+                        self.panel_id = Some(s.id.clone());
+                    }
+                }
+            }
+            if ui.ctx().input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::T)) {
+                new_session = true;
+            }
+            egui::Panel::bottom("ticker").exact_size(26.0).show(ui, |ui| {
+                ui.horizontal_centered(|ui| {
+                    if list.is_empty() {
+                        ui.label(RichText::new("✨ Miku đang rảnh — ⌘T tạo session · ⌘⇧M chat cạnh Miku").size(11.0).color(MUTED));
+                    }
+                    for s in list {
+                        ui.label(RichText::new("●").color(status_color(s)));
+                        ui.label(RichText::new(format!("#{} {}", s.slot, s.name)).strong().size(11.0));
+                        ui.add(egui::Label::new(RichText::new(format!("{} · {}", s.status.label(), shorten(&s.detail(), 60))).size(11.0).color(MUTED)).truncate());
+                        ui.separator();
+                    }
+                });
+            });
+            egui::Panel::left("side").exact_size(270.0).show(ui, |ui| {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Sessions").strong().color(MIKU));
+                    ui.label(RichText::new(list.len().to_string()).color(MUTED));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("＋ Mới ⌘T").clicked() {
+                            new_session = true;
+                        }
+                        if ui.selectable_label(self.panel_settings, "⚙").on_hover_text("Cài đặt").clicked() {
+                            self.panel_settings = !self.panel_settings;
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                let list_h = (ui.available_height() - 130.0).max(120.0);
+                egui::ScrollArea::vertical().id_salt("side-list").max_height(list_h).auto_shrink([false, true]).show(ui, |ui| {
+                for s in list {
+                    let sel = self.panel_id.as_ref() == Some(&s.id);
+                    let r = Frame::new()
+                        .fill(if sel { MIKU.gamma_multiply(0.14) } else { Color32::from_white_alpha(6) })
+                        .stroke(Stroke::new(1.0, if sel { MIKU } else { Color32::from_white_alpha(16) }))
+                        .corner_radius(8)
+                        .inner_margin(Margin::same(8))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(format!("#{}", s.slot)).strong().color(status_color(s)));
+                                ui.add(egui::Label::new(RichText::new(&s.name).strong()).truncate());
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(RichText::new(s.status.label()).size(10.5).color(status_color(s)));
+                                });
+                            });
+                            ui.add(egui::Label::new(RichText::new(shorten(&s.detail(), 160)).size(11.0).color(MUTED)).wrap());
+                            if let Some(c) = s.context_tokens {
+                                ui.label(RichText::new(format!("ctx {}", fmt_num(c))).size(10.0).color(DIM));
+                            }
+                        })
+                        .response
+                        .interact(Sense::click());
+                    if r.clicked() {
+                        self.panel_id = Some(s.id.clone());
+                        self.panel_settings = false;
+                        self.state.mark_seen(&s.id);
+                    }
+                    self.session_menu(&r, s);
+                    ui.add_space(4.0);
+                }
+                });
+                ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+                    if let Some(u) = self.state.usage.lock().unwrap().clone() {
+                        let total = |t: &crate::usage::Tokens| t.input + t.output + t.cache_write;
+                        for m in u.by_model.iter().take(3).rev() {
+                            ui.label(RichText::new(format!("{}  {}", m.model.trim_start_matches("claude-"), fmt_num(total(&m.tokens)))).size(10.5).color(MUTED));
+                        }
+                        if let (Some(_), Some(end)) = (u.block_start, u.block_end) {
+                            ui.label(RichText::new(format!("5h: {} · {}/phút · reset {}", fmt_num(total(&u.block)), fmt_num(u.burn_per_min), hm(end))).size(10.5));
+                        }
+                        ui.label(RichText::new(format!("in {} · out {} · cache+ {} · cache↺ {}", fmt_num(u.today.input), fmt_num(u.today.output), fmt_num(u.today.cache_write), fmt_num(u.today.cache_read))).size(10.0).color(MUTED));
+                        ui.label(RichText::new(format!("Hôm nay {} token · {} msg", fmt_num(total(&u.today)), u.today_messages)).strong().color(MIKU));
+                        ui.separator();
+                    }
+                });
+            });
+            egui::CentralPanel::default().show(ui, |ui| {
+                if self.panel_settings {
+                    self.settings.show(ui, &self.state, list);
+                    return;
+                }
+                let Some(s) = self.panel_id.as_ref().and_then(|id| list.iter().find(|s| &s.id == id)).cloned() else {
+                    ui.centered_and_justified(|ui| ui.label(RichText::new("Chưa có session — ⌘T để tạo").color(MUTED)));
+                    return;
+                };
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("#{} {}", s.slot, s.name)).strong().size(14.0));
+                    ui.label(RichText::new(s.status.label()).color(status_color(&s)));
+                    ui.add(egui::Label::new(RichText::new(home(&s.cwd)).size(11.0).color(MUTED)).truncate());
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("✕ Đóng session").clicked() {
+                            sessions::close(&self.state, &s.id);
+                        }
+                        if ui.add_enabled(s.status == Status::Working, egui::Button::new("⏹ Dừng")).clicked() {
+                            let _ = sessions::write(&self.state, &s.id, b"\x1b");
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                self.term.show(ui, &self.state, &s.id);
+            });
+        });
+        if new_session {
+            let ctx = ctx.clone();
+            self.set_chat(&ctx, true);
+            self.open_picker(None);
+        }
+        if close {
+            self.panel_open = false;
+        }
+    }
+
+    pub fn tray_title(list: &[SessionInfo]) -> Option<String> {
+        let alerts = list.iter().filter(|s| s.alert()).count();
+        let working = list.iter().filter(|s| s.status == Status::Working).count();
+        match (alerts, working) {
+            (0, 0) => None,
+            (0, w) => Some(format!("⏳{w}")),
+            (a, _) => Some(format!("🔴{a}")),
+        }
+    }
+}
+
+impl eframe::App for MikuApp {
+    fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
+        [0.0, 0.0, 0.0, 0.0]
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        if ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+        }
+        self.handle_cmds(&ctx);
+        self.handle_position(&ctx);
+        self.shortcuts(&ctx);
+        let list = self.state.list();
+        self.tray_title = Self::tray_title(&list);
+
+        let full = ui.max_rect();
+        if self.chat_open {
+            let chat_rect = Rect::from_min_max(full.min + Vec2::new(2.0, 2.0), Pos2::new(full.max.x - 4.0, full.max.y - 252.0));
+            let mut cu = ui.new_child(egui::UiBuilder::new().max_rect(chat_rect));
+            Frame::new()
+                .fill(GLASS)
+                .stroke(Stroke::new(1.0, MIKU.gamma_multiply(0.3)))
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(Margin::same(8))
+                .show(&mut cu, |ui| {
+                    ui.set_min_size(chat_rect.size() - Vec2::splat(18.0));
+                    ui.set_max_size(chat_rect.size() - Vec2::splat(18.0));
+                    self.draw_chat(ui, &list);
+                });
+            if self.help {
+                self.draw_help(&ctx);
+            }
+        }
+        self.draw_bottom(ui, &list);
+        self.draw_panel(&ctx, &list);
+        self.apply_menu_action(&ctx);
+    }
+}
