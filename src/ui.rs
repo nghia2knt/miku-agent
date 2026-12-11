@@ -1755,6 +1755,7 @@ impl MikuApp {
         let mut close = false;
         let mut new_session = false;
         ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("panel"), builder, |ui, _| {
+            crate::term::ctrl_copy(ui.ctx());
             if ui.ctx().input(|i| i.viewport().close_requested()) {
                 close = true;
             }
@@ -1911,6 +1912,7 @@ impl eframe::App for MikuApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        crate::term::ctrl_copy(ui.ctx());
         let ctx = ui.ctx().clone();
         if ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
