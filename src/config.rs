@@ -50,6 +50,12 @@ pub fn slug(name: &str) -> String {
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]
 pub struct ProjectConfig {
+    pub language: String,
+    pub avatar_name: String,
+    pub avatar_image: String,
+    pub avatar_scale: f64,
+    pub theme: crate::theme::Theme,
+    pub launch_at_login: bool,
     pub user_title: String,
     pub claude_command: String,
     pub workspace: String,
@@ -58,7 +64,16 @@ pub struct ProjectConfig {
 
 impl Default for ProjectConfig {
     fn default() -> Self {
-        Self { user_title: "anh".into(), claude_command: "claude".into(), workspace: "~/.miku-agent/workspace".into(), projects: Vec::new() }
+        Self {
+            language: crate::i18n::DEFAULT.into(),
+            avatar_name: crate::i18n::DEFAULT_AVATAR.into(),
+            avatar_image: String::new(),
+            avatar_scale: 1.0,
+            theme: crate::theme::Theme::default(),
+            launch_at_login: true,
+            user_title: String::new(),
+            claude_command: "claude".into(), workspace: "~/.miku-agent/workspace".into(), projects: Vec::new(),
+        }
     }
 }
 
@@ -73,7 +88,7 @@ impl ProjectConfig {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
         let body = serde_yaml::to_string(self).map_err(|e| e.to_string())?;
-        let header = "# Miku Agent — cấu hình cá nhân (dự án, cách xưng hô, lệnh claude).\n# Sửa trong app: giao diện lớn → ⚙ Cài đặt.\n";
+        let header = "# Ani Agent — personal config (language, avatar name, projects, claude command).\n# Edit in the app: main window → ⚙ Settings.\n";
         std::fs::write(path, format!("{header}{body}")).map_err(|e| e.to_string())
     }
 
@@ -95,9 +110,18 @@ impl ProjectConfig {
                 g.color = "#39c5bb".into();
             }
         }
-        if self.user_title.trim().is_empty() {
-            self.user_title = "anh".into();
+        self.user_title = self.user_title.trim().to_string();
+        self.language = self.language.trim().to_string();
+        if !crate::i18n::valid_code(&self.language) {
+            self.language = crate::i18n::DEFAULT.into();
         }
+        self.avatar_name = self.avatar_name.trim().to_string();
+        if self.avatar_name.is_empty() {
+            self.avatar_name = crate::i18n::DEFAULT_AVATAR.into();
+        }
+        self.avatar_image = collapse_home(self.avatar_image.trim());
+        self.avatar_scale = if self.avatar_scale.is_finite() && self.avatar_scale > 0.0 { self.avatar_scale.clamp(0.5, 2.0) } else { 1.0 };
+        self.theme = self.theme.normalized();
         if self.claude_command.trim().is_empty() {
             self.claude_command = "claude".into();
         }
@@ -108,9 +132,11 @@ impl ProjectConfig {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    #[serde(skip_serializing)]
     pub avatar_path: Option<String>,
     pub avatar_right: Option<f64>,
     pub avatar_bottom: Option<f64>,
+    #[serde(skip_serializing)]
     pub avatar_scale: f64,
     pub sound: bool,
     pub notify: bool,
@@ -149,7 +175,15 @@ impl Config {
         let text = std::fs::read_to_string(path).ok();
         let mut cfg: Config = text.as_deref().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
         match ProjectConfig::load(project_path) {
-            Some(p) => cfg.project = p.normalized(),
+            Some(p) => {
+                cfg.project = p.normalized();
+                let raw = std::fs::read_to_string(project_path).unwrap_or_default();
+                if !raw.lines().any(|l| l.starts_with("avatar_scale:")) {
+                    cfg.migrate_avatar();
+                    let _ = cfg.project.save(project_path);
+                    cfg.save(path);
+                }
+            }
             None => {
                 let legacy: Legacy = text.as_deref().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
                 if legacy.projects.is_some() || legacy.claude_command.is_some() {
@@ -159,6 +193,7 @@ impl Config {
                     }
                     p.projects = legacy.projects.unwrap_or_default();
                     cfg.project = p.normalized();
+                    cfg.migrate_avatar();
                     let _ = cfg.project.save(project_path);
                     cfg.save(path);
                 } else {
@@ -167,6 +202,12 @@ impl Config {
             }
         }
         cfg
+    }
+
+    fn migrate_avatar(&mut self) {
+        self.project.avatar_image = self.avatar_path.take().map(|p| collapse_home(&p)).unwrap_or_default();
+        self.project.avatar_scale = self.avatar_scale;
+        self.project = self.project.clone().normalized();
     }
 
     pub fn save(&self, path: &Path) {
@@ -214,11 +255,14 @@ mod tests {
         let (json, yaml) = (dir.join("config.json"), dir.join(PROJECT_FILE));
         assert!(Config::load(&json, &yaml).first_run);
 
-        std::fs::write(&json, r##"{"sound":false,"claude_command":"claude --model opus","projects":[{"key":"t","name":"T","root":"/tmp","color":"#010203"}]}"##).unwrap();
+        std::fs::write(&json, r##"{"sound":false,"avatar_scale":1.25,"avatar_path":"/tmp/a.png","claude_command":"claude --model opus","projects":[{"key":"t","name":"T","root":"/tmp","color":"#010203"}]}"##).unwrap();
         let c = Config::load(&json, &yaml);
         assert!(!c.first_run && !c.sound);
         assert_eq!(c.project.claude_command, "claude --model opus");
         assert_eq!(c.project.projects.len(), 1);
+        assert_eq!(c.project.avatar_scale, 1.25);
+        assert_eq!(c.project.avatar_image, "/tmp/a.png");
+        assert!(!std::fs::read_to_string(&json).unwrap().contains("avatar_path"));
         assert!(yaml.exists());
         assert!(!std::fs::read_to_string(&json).unwrap().contains("projects"));
         let _ = std::fs::remove_dir_all(dir);

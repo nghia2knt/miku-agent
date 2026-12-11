@@ -69,13 +69,58 @@ fn key_bytes(key: Key, m: egui::Modifiers, app_cursor: bool) -> Option<Vec<u8>> 
     }
 }
 
+type Cell = (i32, u16);
+
 pub struct TermView {
     pub scroll: usize,
+    sel: Option<(Cell, Cell)>,
+    sel_id: String,
+}
+
+fn ordered(a: Cell, b: Cell) -> (Cell, Cell) {
+    if a <= b {
+        (a, b)
+    } else {
+        (b, a)
+    }
+}
+
+fn selected_text(scr: &vt100::Screen, a: Cell, b: Cell) -> String {
+    let (rows, cols) = scr.size();
+    let ((r0, c0), (r1, c1)) = ordered(a, b);
+    if r1 < 0 || r0 >= rows as i32 {
+        return String::new();
+    }
+    let (r0, c0) = if r0 < 0 { (0, 0) } else { (r0 as u16, c0) };
+    let (r1, c1) = if r1 >= rows as i32 { (rows - 1, cols) } else { (r1 as u16, (c1 + 1).min(cols)) };
+    let text = scr.contents_between(r0, c0, r1, c1);
+    text.lines().map(str::trim_end).collect::<Vec<_>>().join("\n")
+}
+
+fn word_bounds(scr: &vt100::Screen, row: u16, col: u16) -> (u16, u16) {
+    let (_, cols) = scr.size();
+    let is_word = |c: u16| {
+        scr.cell(row, c)
+            .map(|x| x.contents())
+            .map(|s| !s.is_empty() && s.chars().all(|ch| ch.is_alphanumeric() || "-_./~:@#%+=".contains(ch)))
+            .unwrap_or(false)
+    };
+    if !is_word(col) {
+        return (col, col);
+    }
+    let (mut a, mut b) = (col, col);
+    while a > 0 && is_word(a - 1) {
+        a -= 1;
+    }
+    while b + 1 < cols && is_word(b + 1) {
+        b += 1;
+    }
+    (a, b)
 }
 
 impl TermView {
     pub fn new() -> Self {
-        Self { scroll: 0 }
+        Self { scroll: 0, sel: None, sel_id: String::new() }
     }
 
     pub fn show(&mut self, ui: &mut egui::Ui, state: &AppState, id: &str) {
@@ -91,10 +136,34 @@ impl TermView {
             sessions::resize(state, id, cols, rows);
         }
 
+        if self.sel_id != id {
+            self.sel = None;
+            self.sel_id = id.to_string();
+        }
         let tid = egui::Id::unique(("term", id));
-        let resp = ui.interact(rect, tid, Sense::click());
-        if resp.clicked() {
+        let resp = ui.interact(rect, tid, Sense::click_and_drag()).on_hover_cursor(egui::CursorIcon::Text);
+        let origin = rect.min + Vec2::new(6.0, 4.0);
+        let cell_at = |p: egui::Pos2| -> Cell {
+            let r = ((p.y - origin.y) / rh).floor() as i32;
+            let c = ((p.x - origin.x) / cw).floor().clamp(0.0, cols.saturating_sub(1) as f32) as u16;
+            (r.clamp(0, rows.saturating_sub(1) as i32), c)
+        };
+        if resp.clicked() || resp.drag_started() {
             resp.request_focus();
+        }
+        if resp.clicked() {
+            self.sel = None;
+        }
+        if resp.drag_started() {
+            if let Some(p) = resp.interact_pointer_pos() {
+                let c = cell_at(p);
+                self.sel = Some((c, c));
+            }
+        }
+        if resp.dragged() {
+            if let (Some(p), Some((a, _))) = (resp.interact_pointer_pos(), self.sel) {
+                self.sel = Some((a, cell_at(p)));
+            }
         }
         let focused = resp.has_focus();
         if focused {
@@ -110,7 +179,13 @@ impl TermView {
             let dy = ui.input(|i| i.smooth_scroll_delta.y);
             if dy.abs() > 0.5 {
                 let lines = (dy / rh).round() as i64;
+                let before = self.scroll;
                 self.scroll = (self.scroll as i64 + lines).clamp(0, 3000) as usize;
+                let delta = self.scroll as i32 - before as i32;
+                if let Some((a, b)) = self.sel.as_mut() {
+                    a.0 += delta;
+                    b.0 += delta;
+                }
             }
         }
 
@@ -119,6 +194,49 @@ impl TermView {
         self.scroll = parser.screen().scrollback();
         let scr = parser.screen();
 
+        if resp.double_clicked() {
+            if let Some(p) = resp.interact_pointer_pos() {
+                let (r, c) = cell_at(p);
+                let (a, b) = word_bounds(scr, r as u16, c);
+                self.sel = Some(((r, a), (r, b)));
+            }
+        }
+        let mut copy = false;
+        let mut select_all = false;
+        resp.context_menu(|ui| {
+            if ui.add_enabled(self.sel.is_some(), egui::Button::new(tr!("term.copy")).shortcut_text("⌘C")).clicked() {
+                copy = true;
+                ui.close();
+            }
+            if ui.add(egui::Button::new(tr!("term.select_all")).shortcut_text("⌘A")).clicked() {
+                select_all = true;
+                ui.close();
+            }
+        });
+        if focused {
+            ui.input(|i| {
+                for e in &i.events {
+                    match e {
+                        egui::Event::Copy | egui::Event::Cut => copy = true,
+                        egui::Event::Key { key: Key::A, pressed: true, modifiers, .. } if modifiers.command => select_all = true,
+                        _ => {}
+                    }
+                }
+            });
+        }
+        if select_all {
+            let (r, c) = scr.size();
+            self.sel = Some(((0, 0), (r as i32 - 1, c.saturating_sub(1))));
+        }
+        if copy {
+            if let Some((a, b)) = self.sel {
+                let text = selected_text(scr, a, b);
+                if !text.is_empty() {
+                    ui.ctx().copy_text(text);
+                }
+            }
+        }
+
         if focused {
             let app_cursor = scr.application_cursor();
             let bracketed = scr.bracketed_paste();
@@ -126,7 +244,7 @@ impl TermView {
             ui.input(|i| {
                 for e in &i.events {
                     match e {
-                        egui::Event::Text(t) => out.extend_from_slice(t.as_bytes()),
+                        egui::Event::Text(t) if !t.is_empty() => out.extend_from_slice(t.as_bytes()),
                         egui::Event::Paste(t) => {
                             if bracketed {
                                 out.extend_from_slice(format!("\x1b[200~{t}\x1b[201~").as_bytes());
@@ -146,6 +264,7 @@ impl TermView {
             });
             if !out.is_empty() {
                 self.scroll = 0;
+                self.sel = None;
                 drop(parser);
                 let _ = sessions::write(state, id, &out);
                 parser = screen.lock().unwrap();
@@ -155,7 +274,6 @@ impl TermView {
 
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 6.0, BG);
-        let origin = rect.min + Vec2::new(6.0, 4.0);
         let (srows, scols) = scr.size();
         for r in 0..srows {
             let mut job = LayoutJob::default();
@@ -193,26 +311,36 @@ impl TermView {
             let galley = ui.fonts_mut(|f| f.layout_job(job));
             painter.galley(origin + Vec2::new(0.0, r as f32 * rh), galley, FG);
         }
+        if let Some((a, b)) = self.sel.filter(|(a, b)| a != b) {
+            let ((r0, c0), (r1, c1)) = ordered(a, b);
+            let fill = crate::theme::accent().gamma_multiply(0.35);
+            for r in r0.max(0)..=r1.min(srows as i32 - 1) {
+                let start = if r == r0 { c0 } else { 0 };
+                let end = if r == r1 { c1 + 1 } else { scols };
+                let p = origin + Vec2::new(start as f32 * cw, r as f32 * rh);
+                painter.rect_filled(Rect::from_min_size(p, Vec2::new(end.saturating_sub(start) as f32 * cw, rh)), 0.0, fill);
+            }
+        }
         if self.scroll == 0 && !scr.hide_cursor() {
             let (cr, cc) = scr.cursor_position();
             let p = origin + Vec2::new(cc as f32 * cw, cr as f32 * rh);
             let cur = Rect::from_min_size(p, Vec2::new(cw, rh));
             if focused {
-                painter.rect_filled(cur, 1.0, Color32::from_rgba_unmultiplied(57, 197, 187, 150));
+                painter.rect_filled(cur, 1.0, crate::theme::accent().gamma_multiply(0.6));
                 ui.output_mut(|o| {
                     o.ime = Some(egui::output::IMEOutput { rect, cursor_rect: cur, purpose: Default::default(), should_interrupt_composition: false })
                 });
             } else {
-                painter.rect_stroke(cur, 1.0, (1.0, Color32::from_rgb(57, 197, 187)), egui::StrokeKind::Inside);
+                painter.rect_stroke(cur, 1.0, (1.0, crate::theme::accent()), egui::StrokeKind::Inside);
             }
         }
         if self.scroll > 0 {
             painter.text(
                 rect.right_top() + Vec2::new(-10.0, 8.0),
                 egui::Align2::RIGHT_TOP,
-                format!("↑ {} dòng · cuộn xuống để quay lại", self.scroll),
+                tr!("term.scrolled", n = self.scroll),
                 FontId::proportional(11.0),
-                Color32::from_rgb(255, 176, 32),
+                crate::theme::waiting(),
             );
         }
     }

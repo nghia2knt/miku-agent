@@ -1,9 +1,9 @@
-# Miku Agent
+# Ani Agent
 
-Mascot desktop (Rust native: eframe/egui + tray-icon) để mở và theo dõi các session Claude Code — không cần mở terminal.
+Mascot desktop (Rust native: eframe/egui + tray-icon, avatar mặc định tên **Miku**, đổi được) để mở và theo dõi các session Claude Code — không cần mở terminal.
 
 ## Tính năng
-- **Avatar luôn nổi** trên mọi màn hình/Space, kéo thả được, nhớ vị trí. Chỉ tắt bằng menu bar → *Thoát Miku Agent*.
+- **Avatar luôn nổi** trên mọi màn hình/Space, kéo thả được, nhớ vị trí. Chỉ tắt bằng menu bar → *Thoát Ani Agent*.
 - **Click Miku** → khung chat ngay cạnh avatar: gõ prompt, gửi vào session Claude Code, câu trả lời hiện ngay trong khung.
   Chưa có session thì tự mở ở thư mục gần nhất. Khi Claude hỏi quyền có nút nhanh 1 / 2 / 3 / Esc.
 - **Card tóm tắt** chữ nhỏ luôn nằm cạnh Miku: usage hôm nay / cửa sổ 5h, từng session đang làm gì, context, thời gian.
@@ -16,6 +16,23 @@ Mascot desktop (Rust native: eframe/egui + tray-icon) để mở và theo dõi c
   Claude cần quyền / chờ bạn → chấm vàng. Đang chạy → avatar nhún + bong bóng "…".
 - **Thanh tóm tắt** dưới panel + hover avatar: từng session đang làm gì (tool đang chạy, thời gian), câu trả lời cuối.
 - **Usage**: token hôm nay (in/out/cache), theo model, cửa sổ 5 giờ (giờ reset, tốc độ token/phút), context hiện tại của từng session.
+
+## Ngôn ngữ, tên avatar, khởi động cùng hệ thống
+Trong ⚙ Cài đặt → 🎛 Chung (áp dụng ngay, lưu vào `config-project.yaml`):
+- **Ngôn ngữ** (`language`): mặc định `en`; có sẵn `en`, `vi`.
+- **Tên avatar** (`avatar_name`): mặc định `Miku`; hiện trên card, menu, câu thoại.
+- **Khởi động cùng hệ thống** (`launch_at_login`, mặc định bật): tạo/xoá LaunchAgent
+  `~/Library/LaunchAgents/dev.mikuagent.desktop.login.plist`.
+
+Tab 🌐 Ngôn ngữ: dịch từng chuỗi (cột tiếng Anh bên cạnh), lọc chuỗi chưa dịch, **＋ Thêm ngôn ngữ** bằng mã (vd `ja`)
+và tên hiển thị. File nằm ở `~/Library/Application Support/dev.mikuagent.desktop/lang/<mã>.yaml`, sửa tay cũng được:
+ô trống dùng tiếng Anh, giữ nguyên `{placeholder}` (`{avatar}` = tên avatar, `{you}` = cách xưng hô),
+các câu thoại thay thế nhau cách bằng `|`. Tạo `lang/vi.yaml` sẽ ghi đè bản dịch tiếng Việt có sẵn.
+
+## Mở bằng VS Code
+- Chuột phải session → **⌨ Mở bằng VS Code**, hoặc nút ⌨ trên thanh chat / nút trong giao diện lớn: mở repo của session.
+- Đường dẫn file trong tin nhắn (tuyệt đối, `~/…` hoặc tương đối với repo, kèm `:dòng:cột` nếu có) được gạch chân —
+  click để mở đúng dòng trong VS Code (`vscode://file/…`). Tool Read/Edit/Write có nút ↗ để mở file đó.
 
 ## Chọn dự án — chỉ cần ↑↓ và ⏎
 ⌘⇧M (chưa có session thì bộ chọn hiện luôn, có rồi thì ⌘N) → **↑↓ chọn nhóm** (Gần đây / các nhóm dự án của bạn / Tự do) → **⏎**
@@ -50,8 +67,8 @@ gõ chữ thì vẫn là nhắn tin bình thường. Vẫn có nút 1 / 2 / 3 / 
 
 ## Thông báo
 Dùng thông báo native của macOS (UserNotifications): **bấm vào thông báo là mở đúng session** trong khung chat.
-Lần đầu chạy macOS sẽ hỏi quyền gửi thông báo cho Miku Agent — chọn Allow
-(hoặc System Settings → Notifications → Miku Agent). Chạy bằng `cargo run` (không có bundle) thì quay về osascript.
+Lần đầu chạy macOS sẽ hỏi quyền gửi thông báo cho Ani Agent — chọn Allow
+(hoặc System Settings → Notifications → Ani Agent). Chạy bằng `cargo run` (không có bundle) thì quay về osascript.
 
 ## Usage gói Claude (% như `/usage`)
 Ô nhỏ góc dưới-trái cạnh Miku: **5h** = session hiện tại (cửa sổ 5 giờ), **7d** = cả tuần. Thanh đổi vàng ≥70%, đỏ ≥90%.
@@ -65,8 +82,8 @@ done rồi ạ ✅", "Em đang cần anh duyệt cho user auth ạ 🙏"…). M�
 xanh lá xong việc. Bấm vào bong bóng để mở session liên quan.
 
 ## Quyền truy cập file của macOS
-Claude chạy như tiến trình con của Miku Agent, nên macOS hỏi quyền (Documents, Desktop, …) đứng tên **Miku Agent**.
-Cấu hình ở **System Settings → Privacy & Security → Files & Folders → Miku Agent**
+Claude chạy như tiến trình con của Ani Agent, nên macOS hỏi quyền (Documents, Desktop, …) đứng tên **Ani Agent**.
+Cấu hình ở **System Settings → Privacy & Security → Files & Folders → Ani Agent**
 (hoặc **Full Disk Access**). App ký ad-hoc nên sau mỗi lần build lại, macOS có thể hỏi lại.
 
 ## Phím tắt
@@ -94,7 +111,7 @@ Trạng thái app (vị trí avatar, thư mục gần đây, âm thanh): `~/Libr
 ## Build
 ```sh
 cargo run                 # chạy thử
-./scripts/bundle.sh       # → target/release/bundle/Miku Agent.app (ký ad-hoc)
+./scripts/bundle.sh       # → target/release/bundle/Ani Agent.app (ký ad-hoc)
 ```
 Cần Rust (rustup) và Xcode Command Line Tools.
 

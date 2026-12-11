@@ -1,4 +1,5 @@
 use crate::sessions::{SessionInfo, Status};
+use crate::i18n::{options, t};
 use crate::transcript::shorten;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -26,49 +27,55 @@ fn task(s: &SessionInfo) -> String {
 }
 
 fn join(names: &[String]) -> String {
+    let and = format!(" {} ", t("mood.and").trim());
     match names {
         [] => String::new(),
         [a] => a.clone(),
-        [a, b] => format!("{a} và {b}"),
-        [rest @ .., last] => format!("{} và {last}", rest.join(", ")),
+        [a, b] => format!("{a}{and}{b}"),
+        [rest @ .., last] => format!("{}{and}{last}", rest.join(", ")),
     }
 }
 
-fn doing(s: &SessionInfo) -> &'static str {
+fn doing(s: &SessionInfo) -> String {
     let a = s.activity.as_deref().unwrap_or("");
     let tool = a.split(':').next().unwrap_or("").trim();
-    match tool {
-        "Bash" => "chạy lệnh",
-        "Edit" | "MultiEdit" | "Write" | "NotebookEdit" => "sửa code",
-        "Read" => "đọc code",
-        "Grep" | "Glob" => "lục code",
-        "WebFetch" | "WebSearch" => "tra cứu",
-        "⚡ Skill" => "dùng skill",
-        "🤖 Agent" => "nhờ agent phụ",
-        "📝 Todo" => "lên kế hoạch",
-        t if t.contains("jira") || t.contains("Jira") => "đọc ticket",
-        t if t.contains(" · ") => "gọi tool",
-        _ => "suy nghĩ",
-    }
+    let key = match tool {
+        "Bash" => "mood.doing.bash",
+        "Edit" | "MultiEdit" | "Write" | "NotebookEdit" => "mood.doing.edit",
+        "Read" => "mood.doing.read",
+        "Grep" | "Glob" => "mood.doing.search",
+        "WebFetch" | "WebSearch" => "mood.doing.web",
+        "⚡ Skill" => "mood.doing.skill",
+        "🤖 Agent" => "mood.doing.agent",
+        "📝 Todo" => "mood.doing.todo",
+        t if t.contains("jira") || t.contains("Jira") => "mood.doing.ticket",
+        t if t.contains(" · ") => "mood.doing.tool",
+        _ => "mood.doing.think",
+    };
+    t(key)
 }
 
-fn bare(t: &str) -> String {
-    let mut t = t.trim_end_matches(|c: char| !c.is_alphanumeric()).to_string();
-    for tail in [" nè anh", " ạ", " nha", " nè"] {
-        if let Some(x) = t.strip_suffix(tail) {
-            t = x.to_string();
+fn bare(text: &str, title: &str) -> String {
+    let mut out = text.trim_end_matches(|c: char| !c.is_alphanumeric()).to_string();
+    for tail in options("mood.tails") {
+        let tail = address(&tail, title);
+        if let Some(x) = out.strip_suffix(tail.as_str()) {
+            out = x.to_string();
             break;
         }
     }
-    t
+    out
 }
 
 fn mins(ms: i64) -> i64 {
     ms / 60_000
 }
 
-fn pick<'a>(seed: u64, options: &[&'a str]) -> &'a str {
-    options[(seed % options.len() as u64) as usize]
+fn choose(seed: u64, options: &[String]) -> String {
+    if options.is_empty() {
+        return String::new();
+    }
+    options[(seed % options.len() as u64) as usize].clone()
 }
 
 fn fill(t: impl AsRef<str>, vars: &[(&str, &str)]) -> String {
@@ -80,35 +87,23 @@ fn capitalize(s: &str) -> String {
     c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
 }
 
-pub fn address(text: &str, title: &str) -> String {
+pub fn title_or_default(title: &str) -> String {
     let title = title.trim();
-    if title.is_empty() || title == "anh" {
-        return text.to_string();
+    if title.is_empty() {
+        t("mood.you")
+    } else {
+        title.to_string()
     }
-    let mut out = String::with_capacity(text.len());
-    let mut word = String::new();
-    let flush = |word: &mut String, out: &mut String| {
-        match word.as_str() {
-            "anh" => out.push_str(title),
-            "Anh" => out.push_str(&capitalize(title)),
-            w => out.push_str(w),
-        }
-        word.clear();
-    };
-    for c in text.chars() {
-        if c.is_alphanumeric() {
-            word.push(c);
-        } else {
-            flush(&mut word, &mut out);
-            out.push(c);
-        }
-    }
-    flush(&mut word, &mut out);
-    out
+}
+
+pub fn address(text: &str, title: &str) -> String {
+    let title = title_or_default(title);
+    text.replace("{You}", &capitalize(&title)).replace("{you}", &title)
 }
 
 pub fn compose(list: &[SessionInfo], now_ms: i64, hour: u32, title: &str) -> Line {
-    let pick = |seed: u64, options: &[&str]| address(pick(seed, options), title);
+    let title = title_or_default(title);
+    let pick = |seed: u64, key: &str| address(&choose(seed, &options(key)), &title);
     let mut h = DefaultHasher::new();
     for s in list {
         (s.slot, s.status as u8, s.unseen).hash(&mut h);
@@ -123,32 +118,29 @@ pub fn compose(list: &[SessionInfo], now_ms: i64, hour: u32, title: &str) -> Lin
     let names = |v: &[&SessionInfo]| v.iter().map(|s| task(s)).collect::<Vec<_>>();
 
     if list.is_empty() {
-        let opts: &[&str] = match hour {
-            0..=4 => &["Khuya rồi á anh, nghỉ sớm đi mai code tiếp nha 🌙", "Giờ này còn thức hả anh… em canh cho, anh ngủ đi 😴"],
-            5..=10 => &["Chào buổi sáng anh ☀ Hôm nay mình làm ticket nào đây ạ?", "Sáng rồi nè, anh giao việc cho em đi ✨"],
-            11..=13 => &["Anh ăn trưa chưa? Ăn xong mình làm tiếp nha 🍱", "Trưa rồi, em rảnh nè, có gì cứ quăng cho em ạ"],
-            18..=23 => &["Tối rồi mà vẫn chăm thế anh 😆 Cần em làm gì không?", "Em đang rảnh, anh có muốn em review gì không ạ?"],
-            _ => &["Em đang rảnh nè, click em để giao việc nha ✨", "Chưa có session nào, em ngồi đợi anh nè~", "Hôm nay mình fix bug hay làm feature đây anh?"],
+        let key = match hour {
+            0..=4 => "mood.idle.night",
+            5..=10 => "mood.idle.morning",
+            11..=13 => "mood.idle.noon",
+            18..=23 => "mood.idle.evening",
+            _ => "mood.idle.day",
         };
         let mood = if hour <= 4 { Mood::Sleepy } else { Mood::Chill };
-        return Line { text: pick(seed, opts).to_string(), mood, target: None };
+        return Line { text: pick(seed, key), mood, target: None };
     }
 
     if !waiting.is_empty() {
         let w = names(&waiting);
         let first = waiting[0];
         let text = if waiting.len() > 1 {
-            fill(pick(seed, &["Có {n} session đang chờ anh duyệt: {all} ạ 🙏", "Anh ơi, {all} đều đang đợi anh trả lời nè"]), &[("{n}", &waiting.len().to_string()), ("{all}", &join(&w))])
+            fill(pick(seed, "mood.wait.many"), &[("{n}", &waiting.len().to_string()), ("{all}", &join(&w))])
         } else {
-            let mut t = fill(
-                pick(seed, &["Em đang cần anh duyệt cho {x} ạ 🙏", "Anh ơi, {x} đang chờ anh bấm quyền nè", "{x} hỏi anh một câu, anh xem giúp em với ạ", "Em kẹt ở {x} rồi, anh duyệt giúp em nha"]),
-                &[("{x}", &w[0])],
-            );
+            let mut text = fill(pick(seed, "mood.wait.one"), &[("{x}", &w[0])]);
             if !working.is_empty() {
-                let opts: &[&str] = if working.len() > 1 { &[", {y} em vẫn đang làm tiếp ạ", ", mấy cái kia em vẫn chạy bình thường"] } else { &[", {y} em vẫn đang làm tiếp ạ", ", trong lúc đó em vẫn lo {y} nha"] };
-                t = bare(&t) + &fill(pick(seed >> 3, opts), &[("{y}", &join(&names(&working)))]);
+                let key = if working.len() > 1 { "mood.wait.also_many" } else { "mood.wait.also_one" };
+                text = bare(&text, &title) + &fill(pick(seed >> 3, key), &[("{y}", &join(&names(&working)))]);
             }
-            t
+            text
         };
         return Line { text, mood: Mood::Waiting, target: Some(first.id.clone()) };
     }
@@ -159,20 +151,20 @@ pub fn compose(list: &[SessionInfo], now_ms: i64, hour: u32, title: &str) -> Lin
         let act = doing(lead);
         let elapsed = lead.turn_started_at.map(|t| mins(now_ms - t)).unwrap_or(0);
         let mut text = if working.len() > 1 {
-            fill(pick(seed, &["Em đang chạy song song {all} cho anh nè 💪", "{n} việc cùng lúc luôn: {all}, anh đợi em xíu nha", "Em bận tay quá, đang lo {all} ạ"]), &[("{all}", &join(&names(&working))), ("{n}", &working.len().to_string())])
+            fill(pick(seed, "mood.busy.many"), &[("{all}", &join(&names(&working))), ("{n}", &working.len().to_string())])
         } else if elapsed >= 5 {
-            fill(pick(seed, &["{x} chạy {m} phút rồi, sắp xong rồi anh ơi 💪", "Em vẫn đang cày {x} nè ({m} phút), anh pha ly cà phê đợi em nha ☕"]), &[("{x}", &x), ("{m}", &elapsed.to_string())])
+            fill(pick(seed, "mood.busy.long"), &[("{x}", &x), ("{m}", &elapsed.to_string())])
         } else {
-            fill(pick(seed, &["Em đang {a} cho {x} nè anh", "Đang xử lý {x} cho anh, em {a} xíu ạ", "{x}: em đang {a}, đợi em chút nha ✍"]), &[("{x}", &x), ("{a}", act)])
+            fill(pick(seed, "mood.busy.one"), &[("{x}", &x), ("{a}", &act)])
         };
         if !fresh.is_empty() {
             let n = fresh.len();
             let extra = if n == 1 {
-                fill(pick(seed >> 5, &[", còn {d} xong rồi ạ ✅", ", {d} thì done rồi nha"]), &[("{d}", &task(fresh[0]))])
+                fill(pick(seed >> 5, "mood.busy.done_one"), &[("{d}", &task(fresh[0]))])
             } else {
-                fill(pick(seed >> 5, &[", {n} cái kia done rồi ạ ✅", ", xong {all} rồi nha"]), &[("{n}", &n.to_string()), ("{all}", &join(&names(&fresh)))])
+                fill(pick(seed >> 5, "mood.busy.done_many"), &[("{n}", &n.to_string()), ("{all}", &join(&names(&fresh)))])
             };
-            text = bare(&text) + &extra;
+            text = bare(&text, &title) + &extra;
         }
         let target = fresh.first().map(|s| s.id.clone()).or(Some(lead.id.clone()));
         return Line { text, mood: Mood::Busy, target };
@@ -181,34 +173,23 @@ pub fn compose(list: &[SessionInfo], now_ms: i64, hour: u32, title: &str) -> Lin
     if !fresh.is_empty() {
         let all_done = list.iter().all(|s| s.status == Status::Done);
         let text = if all_done && list.len() > 1 {
-            fill(pick(seed, &["Tất cả done rồi ạ! Xong {all} rồi nha anh 🎉", "Xong hết rồi anh ơi 🎉 {all} đều ổn rồi ạ", "Done sạch sẽ: {all}. Anh check giúp em nha ✨"]), &[("{all}", &join(&names(&fresh)))])
+            fill(pick(seed, "mood.done.all"), &[("{all}", &join(&names(&fresh)))])
         } else {
             let s = fresh[0];
-            let took = s.last_turn_ms.filter(|ms| *ms >= 60_000).map(|ms| format!(" ({} phút)", mins(ms))).unwrap_or_default();
-            fill(pick(seed, &["Xong {x} rồi nha anh{t} ✅", "{x} done rồi ạ{t}, anh xem kết quả giúp em 🎉", "Em làm xong {x} rồi nè{t}, khen em đi 😆"]), &[("{x}", &task(s)), ("{t}", &took)])
+            let took = s.last_turn_ms.filter(|ms| *ms >= 60_000).map(|ms| fill(t("mood.done.took"), &[("{m}", &mins(ms).to_string())])).unwrap_or_default();
+            fill(pick(seed, "mood.done.one"), &[("{x}", &task(s)), ("{t}", &took)])
         };
         return Line { text, mood: Mood::Happy, target: Some(fresh[0].id.clone()) };
     }
 
     let exited: Vec<&SessionInfo> = list.iter().filter(|s| s.status == Status::Exited).collect();
     if !exited.is_empty() {
-        return Line {
-            text: fill(pick(seed, &["{x} thoát mất rồi anh ơi, đóng nó đi rồi mở lại nha", "Claude ở {x} tắt rồi ạ, chuột phải để đóng session nha"]), &[("{x}", &task(exited[0]))]),
-            mood: Mood::Sleepy,
-            target: Some(exited[0].id.clone()),
-        };
+        return Line { text: fill(pick(seed, "mood.exited"), &[("{x}", &task(exited[0]))]), mood: Mood::Sleepy, target: Some(exited[0].id.clone()) };
     }
 
     let x = task(&list[0]);
-    let opts: &[&str] = if list.len() > 1 {
-        &["{n} session đang rảnh, anh giao thêm việc cho em nha ✨", "Em xong việc rồi, ngồi chờ anh ở {x} nè~", "Rảnh tay rồi ạ, anh muốn em làm gì tiếp?"]
-    } else {
-        &["Em xong việc rồi, ngồi chờ anh ở {x} nè~", "Rảnh tay rồi ạ, anh muốn em làm gì tiếp?", "Có gì mới cho {x} không anh? Em sẵn sàng rồi 💙"]
-    };
-    let text = fill(
-        pick(seed, opts),
-        &[("{n}", &list.len().to_string()), ("{x}", &x)],
-    );
+    let key = if list.len() > 1 { "mood.free.many" } else { "mood.free.one" };
+    let text = fill(pick(seed, key), &[("{n}", &list.len().to_string()), ("{x}", &x)]);
     Line { text, mood: Mood::Chill, target: None }
 }
 
@@ -263,13 +244,13 @@ mod tests {
         assert!(l.text.contains("user auth"), "{}", l.text);
 
         let l = compose(&[sess(1, "billing-api", Status::NeedsInput, true)], now, 15, "sếp");
-        assert!(!l.text.split(|c: char| !c.is_alphanumeric()).any(|w| w == "anh" || w == "Anh"), "{}", l.text);
+        assert!(!l.text.contains('{'), "{}", l.text);
     }
 
     #[test]
     fn address_replaces_whole_words_only() {
-        assert_eq!(address("Anh ơi, xong cho anh rồi, nhanh lắm", "sếp"), "Sếp ơi, xong cho sếp rồi, nhanh lắm");
-        assert_eq!(address("Anh ơi", "anh"), "Anh ơi");
+        assert_eq!(address("{You} ơi, xong cho {you} rồi, nhanh lắm", "sếp"), "Sếp ơi, xong cho sếp rồi, nhanh lắm");
+        assert_eq!(address("Hi {you}", " "), "Hi boss");
     }
 
     #[test]

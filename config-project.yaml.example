@@ -1,18 +1,28 @@
-# Miku Agent — cấu hình cá nhân. Copy thành config-project.yaml (đã gitignore) rồi sửa,
-# hoặc cấu hình trực tiếp trong app: giao diện lớn → ⚙ Cài đặt (lần đầu mở app sẽ tự hiện).
-# App đọc file ở: ~/Library/Application Support/dev.mikuagent.desktop/config-project.yaml
-# scripts/install.sh copy config-project.yaml của repo sang đó nếu ở đó chưa có file.
+# Ani Agent — personal config. Copy to config-project.yaml (gitignored) and edit,
+# or configure it in the app: main window → ⚙ Settings (shown automatically on first launch).
+# The app reads: ~/Library/Application Support/dev.mikuagent.desktop/config-project.yaml
+# scripts/install.sh copies the repo's config-project.yaml there if none exists yet.
 
-# Miku gọi bạn là gì (anh / chị / sếp / bạn / tên riêng…)
-user_title: anh
+# UI language: en (default), vi, or any code you add under
+# ~/Library/Application Support/dev.mikuagent.desktop/lang/<code>.yaml (Settings → 🌐 Language)
+language: en
 
-# Lệnh chạy Claude Code cho mỗi session; thêm cờ mặc định nếu muốn, ví dụ: claude --model opus
+# Avatar name shown on the card, menus and speech bubble
+avatar_name: Miku
+
+# Start Ani Agent when you log in to macOS (LaunchAgent in ~/Library/LaunchAgents)
+launch_at_login: true
+
+# How the avatar addresses you (empty = language default: "boss" in English, "anh" in Vietnamese)
+user_title: ''
+
+# Command that runs Claude Code for each session; add default flags if you like, e.g. claude --model opus
 claude_command: claude
 
-# Thư mục cho lựa chọn "Tự do" trong bộ chọn session
+# Folder used by the "Free" option in the session picker
 workspace: ~/.miku-agent/workspace
 
-# Mỗi nhóm là một thư mục; các thư mục con bên trong hiện thành repo trong bộ chọn session.
+# Each group is a folder; its subfolders show up as repos in the session picker.
 projects:
   - key: work
     name: WORK

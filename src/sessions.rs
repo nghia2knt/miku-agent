@@ -23,15 +23,15 @@ pub enum Status {
 }
 
 impl Status {
-    pub fn label(self) -> &'static str {
-        match self {
-            Status::Starting => "khởi động",
-            Status::Idle => "sẵn sàng",
-            Status::Working => "đang chạy",
-            Status::NeedsInput => "cần bạn",
-            Status::Done => "xong",
-            Status::Exited => "đã thoát",
-        }
+    pub fn label(self) -> String {
+        crate::i18n::t(match self {
+            Status::Starting => "status.starting",
+            Status::Idle => "status.idle",
+            Status::Working => "status.working",
+            Status::NeedsInput => "status.needs_input",
+            Status::Done => "status.done",
+            Status::Exited => "status.exited",
+        })
     }
 }
 
@@ -68,15 +68,15 @@ impl SessionInfo {
 
     pub fn detail(&self) -> String {
         match self.status {
-            Status::Working => self.activity.clone().unwrap_or_else(|| "Đang suy nghĩ…".into()),
-            Status::NeedsInput => self.notice.clone().unwrap_or_else(|| "Claude đang chờ bạn".into()),
-            Status::Exited => self.notice.clone().unwrap_or_else(|| "Đã thoát".into()),
-            Status::Starting => "Đang khởi động Claude…".into(),
+            Status::Working => self.activity.clone().unwrap_or_else(|| tr!("detail.thinking")),
+            Status::NeedsInput => self.notice.clone().unwrap_or_else(|| tr!("detail.waiting")),
+            Status::Exited => self.notice.clone().unwrap_or_else(|| tr!("detail.exited")),
+            Status::Starting => tr!("detail.starting"),
             _ => self
                 .last_message
                 .clone()
                 .or_else(|| self.last_prompt.clone())
-                .unwrap_or_else(|| "Sẵn sàng nhận prompt".into()),
+                .unwrap_or_else(|| tr!("detail.ready")),
         }
     }
 }
@@ -242,6 +242,12 @@ impl AppState {
         Ok(())
     }
 
+    pub fn update_project(&self, f: impl FnOnce(&mut crate::config::ProjectConfig)) -> Result<(), String> {
+        let mut p = self.config.lock().unwrap().project.clone();
+        f(&mut p);
+        self.save_project(p)
+    }
+
     pub fn chat(&self, id: &str) -> (u64, Vec<ChatMsg>) {
         let sessions = self.sessions.lock().unwrap();
         sessions.iter().find(|s| s.info.id == id).map(|s| (s.chat_rev, s.chat.clone())).unwrap_or_default()
@@ -287,7 +293,7 @@ pub fn spawn(state: &Arc<AppState>, cwd: String, name: Option<String>) -> Result
 fn spawn_with(state: &Arc<AppState>, cwd: String, name: Option<String>, resume: Option<&SavedSession>) -> Result<String, String> {
     let cwd_path = Path::new(&cwd);
     if !cwd_path.is_dir() {
-        return Err(format!("Thư mục không tồn tại: {cwd}"));
+        return Err(tr!("session.dir_missing", path = cwd));
     }
     let slot = {
         let sessions = state.sessions.lock().unwrap();
@@ -339,7 +345,7 @@ fn spawn_with(state: &Arc<AppState>, cwd: String, name: Option<String>, resume: 
         title: resume.and_then(|r| r.title.clone()),
         last_prompt: None,
         last_message: None,
-        activity: Some("Đang khởi động Claude…".into()),
+        activity: Some(tr!("detail.starting")),
         notice: None,
         context_tokens: None,
         tool_count: 0,
@@ -390,9 +396,9 @@ fn spawn_with(state: &Arc<AppState>, cwd: String, name: Option<String>, resume: 
         st.update(&id_w, |s| {
             s.status = Status::Exited;
             s.activity = None;
-            s.notice = Some(format!("Claude đã thoát (code {code})"));
+            s.notice = Some(tr!("session.exited_code", code = code));
         });
-        push_chat(&st, &id_w, "system", format!("Claude đã thoát (code {code})"));
+        push_chat(&st, &id_w, "system", tr!("session.exited_code", code = code));
         st.notify();
     });
 
@@ -492,7 +498,7 @@ pub fn send_prompt(state: &Arc<AppState>, id: &str, text: &str) -> Result<(), St
         s.info.status
     };
     match status {
-        Status::Exited => Err("Session đã thoát, hãy tạo session mới".into()),
+        Status::Exited => Err(tr!("session.exited")),
         Status::Starting => Ok(()),
         _ => {
             write(state, id, format!("\x1b[200~{text}\x1b[201~").as_bytes())?;

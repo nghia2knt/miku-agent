@@ -14,6 +14,7 @@ pub struct ToolCall {
     pub name: String,
     pub summary: String,
     pub detail: Option<String>,
+    pub path: Option<String>,
     pub status: &'static str,
     pub result: Option<String>,
     pub result_lines: usize,
@@ -55,7 +56,7 @@ fn todo_lines(input: &Value) -> (String, String) {
             format!("{mark} {}", t["content"].as_str().unwrap_or(""))
         })
         .collect();
-    (format!("{done}/{} xong", todos.len()), lines.join("\n"))
+    (tr!("feed.todo_done", done = done, total = todos.len()), lines.join("\n"))
 }
 
 pub fn todo_status(input: &Value) -> Option<String> {
@@ -114,7 +115,7 @@ pub fn tool_info(name: &str, input: &Value) -> (&'static str, String, Option<Str
         "Grep" | "Glob" => (
             "tool",
             shorten(&get("pattern").unwrap_or_default(), 80),
-            get("path").map(|p| format!("trong {p}")),
+            get("path").map(|p| tr!("feed.in_path", path = p)),
         ),
         "WebFetch" => ("tool", shorten(&get("url").unwrap_or_default(), 90), get("prompt")),
         "WebSearch" => ("tool", shorten(&get("query").unwrap_or_default(), 90), None),
@@ -161,7 +162,7 @@ fn result_text(content: &Value) -> String {
             .iter()
             .filter_map(|i| match i.get("type").and_then(Value::as_str) {
                 Some("text") => i.get("text").and_then(Value::as_str).map(str::to_string),
-                Some("image") => Some("[ảnh]".into()),
+                Some("image") => Some(tr!("feed.image")),
                 _ => None,
             })
             .collect::<Vec<_>>()
@@ -189,7 +190,7 @@ fn user_text(text: &str) -> Option<Event> {
         return (!out.is_empty()).then(|| Event::System { text: shorten(out, 300), ts: 0 });
     }
     if t.starts_with("[Request interrupted by user") {
-        return Some(Event::System { text: "Đã dừng theo yêu cầu".into(), ts: 0 });
+        return Some(Event::System { text: tr!("feed.interrupted"), ts: 0 });
     }
     Some(Event::User { text: clip(t, 6000), ts: 0 })
 }
@@ -230,7 +231,7 @@ pub fn parse_line(line: &[u8]) -> Vec<Event> {
                                 });
                             }
                             Some("text") => texts.push(i["text"].as_str().unwrap_or("").to_string()),
-                            Some("image") => texts.push("[ảnh]".into()),
+                            Some("image") => texts.push(tr!("feed.image")),
                             _ => {}
                         }
                     }
@@ -263,6 +264,7 @@ pub fn parse_line(line: &[u8]) -> Vec<Event> {
                                 name: display_name(name),
                                 summary,
                                 detail,
+                                path: ["file_path", "notebook_path"].iter().find_map(|k| i["input"].get(*k).and_then(Value::as_str)).map(str::to_string),
                                 status: "running",
                                 result: None,
                                 result_lines: 0,

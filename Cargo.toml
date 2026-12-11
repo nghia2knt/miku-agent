@@ -1,5 +1,5 @@
 [package]
-name = "miku-agent"
+name = "ani-agent"
 version = "0.2.0"
 edition = "2021"
 description = "Native desktop mascot client for Claude Code sessions"

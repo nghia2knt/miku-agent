@@ -3,18 +3,12 @@ use crate::projects::hex;
 use crate::sessions::{AppState, SessionInfo};
 use eframe::egui::{self, Align, Color32, Frame, Layout, Margin, RichText, Stroke};
 use serde_json::Value;
+use crate::theme;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-const MIKU: Color32 = Color32::from_rgb(57, 197, 187);
-const MUTED: Color32 = Color32::from_rgb(135, 150, 166);
-const DIM: Color32 = Color32::from_rgb(95, 111, 128);
-const RED: Color32 = Color32::from_rgb(255, 59, 92);
-const AMBER: Color32 = Color32::from_rgb(255, 176, 32);
-const PURPLE: Color32 = Color32::from_rgb(176, 124, 255);
-const BLUE: Color32 = Color32::from_rgb(79, 140, 255);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tab {
@@ -26,11 +20,15 @@ pub enum Tab {
     Commands,
     ClaudeSettings,
     Mcp,
+    Language,
+    Appearance,
 }
 
-const TABS: [(Tab, &str); 8] = [
-    (Tab::Projects, "📁 Dự án"),
-    (Tab::General, "🎛 Chung"),
+const TABS: [(Tab, &str); 10] = [
+    (Tab::Projects, "tab.projects"),
+    (Tab::General, "tab.general"),
+    (Tab::Appearance, "tab.appearance"),
+    (Tab::Language, "tab.language"),
     (Tab::ClaudeMd, "📝 CLAUDE.md"),
     (Tab::Skills, "⚡ Skills"),
     (Tab::Agents, "🤖 Agents"),
@@ -60,6 +58,23 @@ pub struct SettingsUi {
     filter: String,
     new_name: String,
     flash: Option<(String, bool, Instant)>,
+    lang_code: Option<String>,
+    lang_draft: Option<LangDraft>,
+    lang_filter: String,
+    lang_missing: bool,
+    new_code: String,
+    new_lang_name: String,
+    avatar_buf: Option<String>,
+    cmds: Vec<crate::ui::Cmd>,
+    avatar_tex: Option<(String, Option<egui::TextureHandle>)>,
+    scale_buf: Option<f32>,
+}
+
+#[derive(Clone, PartialEq)]
+struct LangDraft {
+    code: String,
+    file: crate::i18n::LangFile,
+    orig: crate::i18n::LangFile,
 }
 
 fn claude_dir() -> PathBuf {
@@ -217,7 +232,21 @@ impl SettingsUi {
             filter: String::new(),
             new_name: String::new(),
             flash: None,
+            lang_code: None,
+            lang_draft: None,
+            lang_filter: String::new(),
+            lang_missing: false,
+            new_code: String::new(),
+            new_lang_name: String::new(),
+            avatar_buf: None,
+            cmds: Vec::new(),
+            avatar_tex: None,
+            scale_buf: None,
         }
+    }
+
+    pub fn take_cmds(&mut self) -> Vec<crate::ui::Cmd> {
+        std::mem::take(&mut self.cmds)
     }
 
     fn say(&mut self, msg: impl Into<String>, ok: bool) {
@@ -227,6 +256,7 @@ impl SettingsUi {
     pub fn show(&mut self, ui: &mut egui::Ui, state: &Arc<AppState>, list: &[SessionInfo]) {
         ui.horizontal_wrapped(|ui| {
             for (t, label) in TABS {
+                let label = if label.contains('.') && !label.contains(' ') { tr!(label) } else { label.to_string() };
                 if ui.selectable_label(self.tab == t, label).clicked() {
                     self.tab = t;
                     self.filter.clear();
@@ -236,7 +266,7 @@ impl SettingsUi {
             if let Some((msg, ok, at)) = &self.flash {
                 if at.elapsed().as_secs() < 5 {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(RichText::new(msg).color(if *ok { MIKU } else { RED }));
+                        ui.label(RichText::new(msg).color(if *ok { theme::accent() } else { theme::alert() }));
                     });
                 }
             }
@@ -249,7 +279,11 @@ impl SettingsUi {
             Tab::Skills | Tab::Agents | Tab::Commands => self.items(ui, list),
             Tab::ClaudeSettings => self.claude_settings(ui, state),
             Tab::Mcp => self.mcp(ui, list),
+            Tab::Language => self.language(ui, state),
+            Tab::Appearance => self.appearance(ui, state),
         }
+        let preview = (self.tab == Tab::Appearance).then(|| self.draft.as_ref().map(|d| d.theme.clone())).flatten();
+        crate::theme::set_preview(preview.as_ref());
     }
 
     fn draft(&mut self, state: &AppState) -> &mut ProjectConfig {
@@ -258,33 +292,41 @@ impl SettingsUi {
 
     fn save_bar(&mut self, ui: &mut egui::Ui, state: &Arc<AppState>) {
         let current = state.config.lock().unwrap().project.clone();
+        if let Some(d) = self.draft.as_mut() {
+            d.language = current.language.clone();
+            d.avatar_name = current.avatar_name.clone();
+            d.avatar_image = current.avatar_image.clone();
+            d.avatar_scale = current.avatar_scale;
+            d.launch_at_login = current.launch_at_login;
+        }
         let dirty = self.draft.as_ref().map(|d| *d != current).unwrap_or(false);
         ui.add_space(8.0);
         ui.horizontal(|ui| {
-            let save = egui::Button::new(RichText::new("💾 Lưu").strong().color(Color32::from_rgb(6, 32, 30))).fill(if dirty { MIKU } else { Color32::from_gray(70) });
+            let save = egui::Button::new(RichText::new(tr!("set.save")).strong().color(theme::on_accent())).fill(if dirty { theme::accent() } else { Color32::from_gray(70) });
             if ui.add_enabled(dirty, save).clicked() {
                 if let Some(d) = self.draft.clone() {
                     match state.save_project(d) {
                         Ok(()) => {
                             self.draft = Some(state.config.lock().unwrap().project.clone());
-                            self.say("Đã lưu config-project.yaml", true);
+                            crate::theme::set(&state.config.lock().unwrap().project.theme);
+                            self.say(tr!("set.saved_yaml"), true);
                         }
-                        Err(e) => self.say(format!("Không lưu được: {e}"), false),
+                        Err(e) => self.say(tr!("set.save_failed", e = e), false),
                     }
                 }
             }
-            if ui.add_enabled(dirty, egui::Button::new("↺ Hoàn tác")).clicked() {
+            if ui.add_enabled(dirty, egui::Button::new(tr!("set.revert"))).clicked() {
                 self.draft = Some(current.clone());
             }
-            if ui.button("📄 Mở file YAML").clicked() {
+            if ui.button(tr!("set.open_yaml")).clicked() {
                 if !state.project_path.exists() {
                     let _ = state.save_project(current.clone());
                 }
                 open_text(&state.project_path);
             }
-            ui.label(RichText::new(collapse_home(&state.project_path.to_string_lossy())).size(10.5).color(DIM));
+            ui.label(RichText::new(collapse_home(&state.project_path.to_string_lossy())).size(10.5).color(theme::dim()));
             if dirty {
-                ui.label(RichText::new("● chưa lưu").color(AMBER));
+                ui.label(RichText::new(tr!("set.unsaved")).color(theme::waiting()));
             }
         });
     }
@@ -295,19 +337,19 @@ impl SettingsUi {
             (c.first_run, c.project.user_title.clone())
         };
         if first_run {
-            Frame::new().fill(MIKU.gamma_multiply(0.12)).stroke(Stroke::new(1.0, MIKU)).corner_radius(10).inner_margin(Margin::same(12)).show(ui, |ui| {
+            Frame::new().fill(theme::accent().gamma_multiply(0.12)).stroke(Stroke::new(1.0, theme::accent())).corner_radius(10).inner_margin(Margin::same(12)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(RichText::new(crate::mood::address("Chào anh! Lần đầu gặp nhau, mình cài đặt chút nha ✨", &title)).strong().size(15.0).color(MIKU));
+                ui.label(RichText::new(crate::mood::address(&tr!("set.welcome"), &title)).strong().size(15.0).color(theme::accent()));
                 ui.add_space(4.0);
-                ui.label("Thêm các thư mục chứa repo của bạn — mỗi thư mục là một nhóm dự án, các thư mục con bên trong là repo.");
-                ui.label("Khi mở session mới chỉ cần ↑↓ chọn nhóm → ⏎ → ↑↓ chọn repo → ⏎.");
-                ui.label(RichText::new("Cấu hình nằm trong config-project.yaml ở thư mục dữ liệu của app, không nằm trong source code.").color(MUTED));
+                ui.label(tr!("set.welcome1"));
+                ui.label(tr!("set.welcome2"));
+                ui.label(RichText::new(tr!("set.welcome3")).color(theme::muted()));
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    if ui.button(RichText::new("📁 Thêm thư mục dự án…").strong()).clicked() {
+                    if ui.button(RichText::new(tr!("set.add_folder")).strong()).clicked() {
                         self.add_folder(state);
                     }
-                    if ui.button("Để sau").clicked() {
+                    if ui.button(tr!("set.later")).clicked() {
                         let d = self.draft(state).clone();
                         let _ = state.save_project(d);
                     }
@@ -316,8 +358,8 @@ impl SettingsUi {
             ui.add_space(8.0);
         }
 
-        ui.label(RichText::new("Nhóm dự án").strong().size(14.0));
-        ui.label(RichText::new("Mỗi nhóm trỏ tới một thư mục; các thư mục con là repo hiện trong bộ chọn session.").color(MUTED));
+        ui.label(RichText::new(tr!("set.groups")).strong().size(14.0));
+        ui.label(RichText::new(tr!("set.groups_hint")).color(theme::muted()));
         ui.add_space(6.0);
         let mut remove = None;
         let mut swap = None;
@@ -325,10 +367,10 @@ impl SettingsUi {
         let n = self.draft(state).projects.len();
         egui::ScrollArea::vertical().id_salt("proj-list").max_height(ui.available_height() - 90.0).show(ui, |ui| {
             egui::Grid::new("proj-grid").num_columns(5).spacing([8.0, 6.0]).striped(true).show(ui, |ui| {
-                ui.label(RichText::new("Màu").color(DIM));
-                ui.label(RichText::new("Tên").color(DIM));
-                ui.label(RichText::new("Thư mục").color(DIM));
-                ui.label(RichText::new("Repo").color(DIM));
+                ui.label(RichText::new(tr!("set.col_color")).color(theme::dim()));
+                ui.label(RichText::new(tr!("set.col_name")).color(theme::dim()));
+                ui.label(RichText::new(tr!("set.col_folder")).color(theme::dim()));
+                ui.label(RichText::new(tr!("set.col_repo")).color(theme::dim()));
                 ui.label("");
                 ui.end_row();
                 let draft = self.draft.as_mut().expect("draft");
@@ -337,10 +379,10 @@ impl SettingsUi {
                     if egui::color_picker::color_edit_button_srgba(ui, &mut c, egui::color_picker::Alpha::Opaque).changed() {
                         g.color = color_hex(c);
                     }
-                    ui.add(egui::TextEdit::singleline(&mut g.name).desired_width(130.0).hint_text("Tên nhóm"));
+                    ui.add(egui::TextEdit::singleline(&mut g.name).desired_width(130.0).hint_text(tr!("set.group_name_hint")));
                     ui.horizontal(|ui| {
                         ui.add(egui::TextEdit::singleline(&mut g.root).desired_width(300.0).hint_text("~/code/team"));
-                        if ui.small_button("Chọn…").clicked() {
+                        if ui.small_button(tr!("set.browse")).clicked() {
                             browse = Some(i);
                         }
                     });
@@ -349,9 +391,9 @@ impl SettingsUi {
                         let count = std::fs::read_dir(&root)
                             .map(|rd| rd.flatten().filter(|e| e.path().is_dir() && !e.file_name().to_string_lossy().starts_with('.')).count())
                             .unwrap_or(0);
-                        ui.label(RichText::new(count.to_string()).color(MUTED));
+                        ui.label(RichText::new(count.to_string()).color(theme::muted()));
                     } else {
-                        ui.label(RichText::new("⚠ không có").color(AMBER));
+                        ui.label(RichText::new(tr!("set.missing")).color(theme::waiting()));
                     }
                     ui.horizontal(|ui| {
                         if ui.add_enabled(i > 0, egui::Button::new("↑").small()).clicked() {
@@ -360,7 +402,7 @@ impl SettingsUi {
                         if ui.add_enabled(i + 1 < n, egui::Button::new("↓").small()).clicked() {
                             swap = Some((i, i + 1));
                         }
-                        if ui.small_button(RichText::new("✕").color(RED)).on_hover_text("Xoá nhóm").clicked() {
+                        if ui.small_button(RichText::new("✕").color(theme::alert())).on_hover_text(tr!("set.remove_group")).clicked() {
                             remove = Some(i);
                         }
                     });
@@ -368,7 +410,7 @@ impl SettingsUi {
                 }
             });
             if n == 0 {
-                ui.label(RichText::new("Chưa có nhóm nào — bộ chọn session chỉ có Gần đây và Tự do.").color(MUTED));
+                ui.label(RichText::new(tr!("set.no_groups")).color(theme::muted()));
             }
         });
         let draft = self.draft(state);
@@ -379,7 +421,7 @@ impl SettingsUi {
             draft.projects.swap(a, b);
         }
         if let Some(i) = browse {
-            if let Some(dir) = rfd::FileDialog::new().set_title("Chọn thư mục chứa repo").pick_folder() {
+            if let Some(dir) = rfd::FileDialog::new().set_title(tr!("set.pick_repo_dir")).pick_folder() {
                 let p = collapse_home(&dir.to_string_lossy());
                 let g = &mut self.draft(state).projects[i];
                 if g.name.trim().is_empty() {
@@ -390,10 +432,10 @@ impl SettingsUi {
             crate::platform::activate();
         }
         ui.horizontal(|ui| {
-            if ui.button("📁 Thêm từ thư mục…").clicked() {
+            if ui.button(tr!("set.add_from_folder")).clicked() {
                 self.add_folder(state);
             }
-            if ui.button("＋ Thêm dòng trống").clicked() {
+            if ui.button(tr!("set.add_row")).clicked() {
                 let colors = ["#4f8cff", "#ff8a3d", "#b06bff", "#4cd28a", "#ff3b5c", "#39c5bb"];
                 let d = self.draft(state);
                 let color = colors[d.projects.len() % colors.len()].to_string();
@@ -404,46 +446,49 @@ impl SettingsUi {
     }
 
     fn add_folder(&mut self, state: &Arc<AppState>) {
-        let dir = rfd::FileDialog::new().set_title("Chọn thư mục chứa repo").pick_folder();
+        let dir = rfd::FileDialog::new().set_title(tr!("set.pick_repo_dir")).pick_folder();
         crate::platform::activate();
         let Some(dir) = dir else { return };
         let colors = ["#4f8cff", "#ff8a3d", "#b06bff", "#4cd28a", "#ff3b5c", "#39c5bb"];
         let d = self.draft(state);
         let color = colors[d.projects.len() % colors.len()].to_string();
-        let name = dir.file_name().map(|n| n.to_string_lossy().to_uppercase()).unwrap_or_else(|| "DỰ ÁN".into());
+        let name = dir.file_name().map(|n| n.to_string_lossy().to_uppercase()).unwrap_or_else(|| tr!("set.default_group"));
         d.projects.push(ProjectGroup { key: slug(&name), name, root: collapse_home(&dir.to_string_lossy()), color });
     }
 
     fn general(&mut self, ui: &mut egui::Ui, state: &Arc<AppState>) {
-        ui.label(RichText::new("Cá nhân hoá").strong().size(14.0));
+        self.instant_settings(ui, state);
+        ui.add_space(12.0);
+        ui.separator();
+        ui.label(RichText::new(tr!("set.personal")).strong().size(14.0));
         ui.add_space(4.0);
         let mut pick_ws = false;
         egui::Grid::new("general-grid").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
             let d = self.draft(state);
-            ui.label("Miku gọi bạn là");
+            ui.label(tr!("set.title_label"));
             ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut d.user_title).desired_width(120.0).hint_text("anh"));
-                let preview = crate::mood::address("Anh ơi, em xong việc cho anh rồi nè ✨", &d.user_title);
-                ui.label(RichText::new(format!("ví dụ: “{preview}”")).italics().color(MUTED));
+                ui.add(egui::TextEdit::singleline(&mut d.user_title).desired_width(120.0).hint_text(tr!("mood.you")));
+                let preview = crate::mood::address(&tr!("set.title_preview"), &d.user_title);
+                ui.label(RichText::new(tr!("set.example", text = preview)).italics().color(theme::muted()));
             });
             ui.end_row();
-            ui.label("Lệnh chạy Claude");
+            ui.label(tr!("set.claude_cmd"));
             ui.vertical(|ui| {
                 ui.add(egui::TextEdit::singleline(&mut d.claude_command).desired_width(360.0).font(egui::TextStyle::Monospace));
-                ui.label(RichText::new("Thêm cờ mặc định, ví dụ: claude --model opus. Áp dụng cho session mở sau khi lưu.").size(10.5).color(DIM));
+                ui.label(RichText::new(tr!("set.claude_cmd_hint")).size(10.5).color(theme::dim()));
             });
             ui.end_row();
-            ui.label("Workspace tự do");
+            ui.label(tr!("set.workspace"));
             ui.horizontal(|ui| {
                 ui.add(egui::TextEdit::singleline(&mut d.workspace).desired_width(300.0));
-                if ui.small_button("Chọn…").clicked() {
+                if ui.small_button(tr!("set.browse")).clicked() {
                     pick_ws = true;
                 }
             });
             ui.end_row();
         });
         if pick_ws {
-            if let Some(dir) = rfd::FileDialog::new().set_title("Thư mục cho workspace tự do").pick_folder() {
+            if let Some(dir) = rfd::FileDialog::new().set_title(tr!("set.workspace_pick")).pick_folder() {
                 self.draft(state).workspace = collapse_home(&dir.to_string_lossy());
             }
             crate::platform::activate();
@@ -452,13 +497,13 @@ impl SettingsUi {
 
         ui.add_space(12.0);
         ui.separator();
-        ui.label(RichText::new("Thông báo").strong().size(14.0));
+        ui.label(RichText::new(tr!("set.notifications")).strong().size(14.0));
         let (mut sound, mut notify) = {
             let c = state.config.lock().unwrap();
             (c.sound, c.notify)
         };
-        let a = ui.checkbox(&mut sound, "Âm thanh khi session xong / cần bạn").changed();
-        let b = ui.checkbox(&mut notify, "Thông báo macOS (bấm vào để mở session)").changed();
+        let a = ui.checkbox(&mut sound, tr!("set.sound")).changed();
+        let b = ui.checkbox(&mut notify, tr!("set.notify")).changed();
         if a || b {
             let mut c = state.config.lock().unwrap();
             c.sound = sound;
@@ -468,23 +513,401 @@ impl SettingsUi {
         }
         ui.add_space(12.0);
         ui.separator();
-        ui.label(RichText::new("File của app").strong().size(14.0));
+        ui.label(RichText::new(tr!("set.files")).strong().size(14.0));
         let dir = crate::sessions::app_dir();
         for (label, p) in [
-            ("Cấu hình cá nhân", state.project_path.clone()),
-            ("Trạng thái app (vị trí avatar, thư mục gần đây)", state.config_path.clone()),
-            ("Hook + statusline Miku gắn vào Claude", state.settings_path.clone()),
+            (tr!("set.file_project"), state.project_path.clone()),
+            (tr!("set.file_state"), state.config_path.clone()),
+            (tr!("set.file_hooks"), state.settings_path.clone()),
+            (tr!("set.file_lang"), crate::i18n::dir()),
         ] {
             ui.horizontal(|ui| {
                 ui.label(label);
-                ui.label(RichText::new(collapse_home(&p.to_string_lossy())).size(10.5).color(DIM));
-                if p.exists() && ui.small_button("Mở").clicked() {
-                    open_text(&p);
+                ui.label(RichText::new(collapse_home(&p.to_string_lossy())).size(10.5).color(theme::dim()));
+                if p.exists() && ui.small_button(tr!("set.open")).clicked() {
+                    if p.is_dir() {
+                        let _ = std::process::Command::new("open").arg(&p).spawn();
+                    } else {
+                        open_text(&p);
+                    }
                 }
             });
         }
-        if ui.button("📂 Mở thư mục dữ liệu").clicked() {
+        if ui.button(tr!("set.open_data")).clicked() {
             let _ = std::process::Command::new("open").arg(&dir).spawn();
+        }
+    }
+
+    fn apply_live(&mut self, state: &Arc<AppState>, f: impl Fn(&mut ProjectConfig)) -> Result<(), String> {
+        let mut live = state.config.lock().unwrap().project.clone();
+        f(&mut live);
+        state.save_project(live)?;
+        if let Some(d) = self.draft.as_mut() {
+            f(d);
+        }
+        Ok(())
+    }
+
+    fn instant_settings(&mut self, ui: &mut egui::Ui, state: &Arc<AppState>) {
+        let live = state.config.lock().unwrap().project.clone();
+        egui::Grid::new("instant-grid").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+            ui.label(tr!("set.language"));
+            ui.vertical(|ui| {
+                let langs = crate::i18n::languages();
+                let current = langs.iter().find(|(c, _)| *c == live.language).map(|(c, n)| format!("{n} ({c})")).unwrap_or_else(|| live.language.clone());
+                let mut chosen = None;
+                egui::ComboBox::from_id_salt("ui-lang").selected_text(current).width(220.0).show_ui(ui, |ui| {
+                    for (code, name) in &langs {
+                        if ui.selectable_label(*code == live.language, format!("{name} ({code})")).clicked() {
+                            chosen = Some(code.clone());
+                        }
+                    }
+                });
+                if let Some(code) = chosen.filter(|c| *c != live.language) {
+                    match self.apply_live(state, |p| p.language = code.clone()) {
+                        Ok(()) => crate::i18n::set_language(&code),
+                        Err(e) => self.say(tr!("set.save_failed", e = e), false),
+                    }
+                }
+                ui.label(RichText::new(tr!("set.language_hint")).size(10.5).color(theme::dim()));
+            });
+            ui.end_row();
+
+            ui.label(tr!("set.system"));
+            ui.vertical(|ui| {
+                let mut on = live.launch_at_login;
+                if ui.checkbox(&mut on, tr!("set.autostart")).changed() {
+                    match crate::autostart::set(on) {
+                        Ok(()) => match self.apply_live(state, |p| p.launch_at_login = on) {
+                            Ok(()) => self.say(if on { tr!("set.autostart_on") } else { tr!("set.autostart_off") }, true),
+                            Err(e) => self.say(tr!("set.save_failed", e = e), false),
+                        },
+                        Err(e) => self.say(tr!("set.autostart_failed", e = e), false),
+                    }
+                }
+                ui.label(RichText::new(tr!("set.autostart_hint", path = collapse_home(&crate::autostart::plist_path().to_string_lossy()))).size(10.5).color(theme::dim()));
+            });
+            ui.end_row();
+        });
+    }
+
+    fn avatar_preview(&mut self, ui: &mut egui::Ui, image: &str) {
+        if self.avatar_tex.as_ref().map(|(p, _)| p != image).unwrap_or(true) {
+            let bytes = if image.trim().is_empty() { Some(include_bytes!("../assets/miku.png").to_vec()) } else { std::fs::read(expand_home(image)).ok() };
+            let tex = bytes.and_then(|b| image::load_from_memory(&b).ok()).map(|img| {
+                let img = img.thumbnail(160, 160).to_rgba8();
+                let color = egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
+                ui.ctx().load_texture("settings-avatar", color, egui::TextureOptions::LINEAR)
+            });
+            self.avatar_tex = Some((image.to_string(), tex));
+        }
+        let size = egui::Vec2::splat(96.0);
+        match self.avatar_tex.as_ref().and_then(|(_, t)| t.clone()) {
+            Some(tex) => {
+                let ts = tex.resolution_vec2();
+                let s = (size.x / ts.x).min(size.y / ts.y);
+                ui.add(egui::Image::new(&tex).fit_to_exact_size(ts * s));
+            }
+            None => {
+                ui.add_sized(size, egui::Label::new(RichText::new("⚠").size(28.0).color(theme::waiting())));
+            }
+        }
+    }
+
+    fn appearance(&mut self, ui: &mut egui::Ui, state: &Arc<AppState>) {
+        let live = state.config.lock().unwrap().project.clone();
+        egui::ScrollArea::vertical().id_salt("appearance").auto_shrink([false, false]).show(ui, |ui| {
+            ui.label(RichText::new(tr!("app.avatar")).strong().size(14.0));
+            ui.add_space(4.0);
+            ui.horizontal_top(|ui| {
+                Frame::new().fill(theme::glass()).stroke(Stroke::new(1.0, theme::accent().gamma_multiply(0.4))).corner_radius(10).inner_margin(Margin::same(8)).show(ui, |ui| {
+                    self.avatar_preview(ui, &live.avatar_image);
+                });
+                ui.add_space(8.0);
+                ui.vertical(|ui| {
+                    egui::Grid::new("avatar-grid").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+                        ui.label(tr!("set.avatar_name"));
+                        ui.vertical(|ui| {
+                            let buf = self.avatar_buf.get_or_insert_with(|| live.avatar_name.clone());
+                            let r = ui.add(egui::TextEdit::singleline(buf).desired_width(160.0).hint_text(crate::i18n::DEFAULT_AVATAR));
+                            if r.changed() {
+                                crate::i18n::set_avatar_name(buf);
+                            }
+                            if r.lost_focus() {
+                                let name = buf.trim().to_string();
+                                self.avatar_buf = None;
+                                if name != live.avatar_name {
+                                    if let Err(e) = self.apply_live(state, |p| p.avatar_name = name.clone()) {
+                                        self.say(tr!("set.save_failed", e = e), false);
+                                    }
+                                }
+                                let saved = state.config.lock().unwrap().project.avatar_name.clone();
+                                crate::i18n::set_avatar_name(&saved);
+                            }
+                            ui.label(RichText::new(tr!("set.avatar_name_hint")).size(10.5).color(theme::dim()));
+                        });
+                        ui.end_row();
+                        ui.label(tr!("app.avatar_image"));
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                if ui.button(tr!("app.choose_image")).clicked() {
+                                    self.cmds.push(crate::ui::Cmd::ChangeAvatar);
+                                }
+                                if ui.add_enabled(!live.avatar_image.is_empty(), egui::Button::new(tr!("app.default_image"))).clicked() {
+                                    self.cmds.push(crate::ui::Cmd::ResetAvatar);
+                                }
+                            });
+                            let shown = if live.avatar_image.is_empty() { tr!("app.default_label") } else { live.avatar_image.clone() };
+                            ui.label(RichText::new(shown).size(10.5).color(theme::dim()));
+                        });
+                        ui.end_row();
+
+                        ui.label(tr!("app.size"));
+                        ui.horizontal(|ui| {
+                            let v = self.scale_buf.get_or_insert(live.avatar_scale as f32);
+                            let r = ui.add(egui::Slider::new(v, 0.6..=1.6).step_by(0.05).custom_formatter(|x, _| format!("{:.0}%", x * 100.0)));
+                            let value = *v;
+                            if (r.drag_stopped() || (r.changed() && !r.dragged())) && (value as f64 - live.avatar_scale).abs() > 0.001 {
+                                self.cmds.push(crate::ui::Cmd::Scale(value));
+                            }
+                            if !r.dragged() && !r.changed() {
+                                self.scale_buf = None;
+                            }
+                            for (label, s) in [(tr!("tray.size_s"), 0.8f32), (tr!("tray.size_m"), 1.0), (tr!("tray.size_l"), 1.25)] {
+                                if ui.selectable_label((live.avatar_scale as f32 - s).abs() < 0.01, label).clicked() {
+                                    self.cmds.push(crate::ui::Cmd::Scale(s));
+                                }
+                            }
+                        });
+                        ui.end_row();
+                    });
+                });
+            });
+
+            ui.add_space(12.0);
+            ui.separator();
+            ui.label(RichText::new(tr!("app.theme")).strong().size(14.0));
+            ui.label(RichText::new(tr!("app.preview_hint")).size(10.5).color(theme::dim()));
+            ui.add_space(4.0);
+            let mut pick = None;
+            ui.horizontal_wrapped(|ui| {
+                ui.label(tr!("app.presets"));
+                let current = self.draft(state).theme.clone();
+                for (name, t) in crate::theme::presets() {
+                    let sel = current.accent == t.accent && current.background == t.background && current.text == t.text;
+                    let dot = theme::parse(&t.accent).unwrap_or(Color32::GRAY);
+                    let b = egui::Button::new(RichText::new(format!("● {name}")).color(dot)).selected(sel);
+                    if ui.add(b).clicked() {
+                        pick = Some(t);
+                    }
+                }
+            });
+            if let Some(mut t) = pick {
+                let d = self.draft(state);
+                t.opacity = d.theme.opacity;
+                d.theme = t;
+            }
+            ui.add_space(6.0);
+            let d = self.draft(state);
+            egui::Grid::new("theme-grid").num_columns(4).spacing([14.0, 8.0]).show(ui, |ui| {
+                for (i, (key, value)) in d.theme.fields_mut().into_iter().enumerate() {
+                    let mut c = theme::parse(value).unwrap_or(Color32::GRAY);
+                    ui.horizontal(|ui| {
+                        if egui::color_picker::color_edit_button_srgba(ui, &mut c, egui::color_picker::Alpha::Opaque).changed() {
+                            *value = theme::to_hex(c);
+                        }
+                        ui.label(tr!(key));
+                    });
+                    ui.label(RichText::new(value.as_str()).monospace().size(10.5).color(theme::dim()));
+                    if i % 2 == 1 {
+                        ui.end_row();
+                    }
+                }
+                ui.end_row();
+                ui.label(tr!("app.opacity"));
+                let mut o = d.theme.opacity as u32;
+                if ui.add(egui::Slider::new(&mut o, 40..=100).suffix("%")).changed() {
+                    d.theme.opacity = o as u8;
+                }
+                ui.end_row();
+            });
+            ui.add_space(6.0);
+            Frame::new().fill(theme::glass()).stroke(Stroke::new(1.0, theme::accent().gamma_multiply(0.3))).corner_radius(10).inner_margin(Margin::same(10)).show(ui, |ui| {
+                ui.set_width(ui.available_width().min(520.0));
+                ui.label(RichText::new(crate::i18n::avatar_name().to_uppercase()).strong().size(10.0).color(theme::accent()));
+                for (c, label) in [
+                    (theme::working(), crate::sessions::Status::Working.label()),
+                    (theme::waiting(), crate::sessions::Status::NeedsInput.label()),
+                    (theme::done(), crate::sessions::Status::Done.label()),
+                    (theme::alert(), tr!("app.c.alert")),
+                    (theme::special(), tr!("app.c.special")),
+                ] {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("●").color(c));
+                        ui.label(RichText::new(label).color(c));
+                        ui.label(RichText::new(tr!("detail.ready")).color(theme::muted()));
+                        ui.label(RichText::new("src/main.rs:12").monospace().underline().color(theme::link()));
+                    });
+                }
+                let b = egui::Button::new(RichText::new(tr!("card.new")).color(theme::on_accent())).fill(theme::accent());
+                ui.add(b);
+            });
+            self.save_bar(ui, state);
+        });
+    }
+
+    fn load_lang(code: &str) -> LangDraft {
+        let mut file = crate::i18n::read_file(code).unwrap_or_default();
+        if file.name.trim().is_empty() {
+            file.name = crate::i18n::languages().into_iter().find(|(c, _)| c == code).map(|(_, n)| n).unwrap_or_else(|| code.to_string());
+        }
+        for key in crate::i18n::keys() {
+            let has = file.strings.get(key).map(|v| !v.trim().is_empty()).unwrap_or(false);
+            if !has {
+                let fallback = if code == "en" { None } else { crate::i18n::builtin_value(code, key) };
+                file.strings.insert(key.to_string(), fallback.unwrap_or(if code == "en" { crate::i18n::english(key) } else { "" }).to_string());
+            }
+        }
+        LangDraft { code: code.to_string(), orig: file.clone(), file }
+    }
+
+    fn save_lang(&mut self, state: &Arc<AppState>) {
+        let Some(d) = self.lang_draft.clone() else { return };
+        let builtin = crate::i18n::is_builtin(&d.code);
+        let strings = d
+            .file
+            .strings
+            .iter()
+            .filter(|(k, v)| {
+                let base = if d.code == "en" { Some(crate::i18n::english(k)) } else { crate::i18n::builtin_value(&d.code, k) };
+                !builtin || base != Some(v.as_str())
+            })
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let file = crate::i18n::LangFile { name: d.file.name.clone(), strings };
+        match crate::i18n::save_file(&d.code, &file) {
+            Ok(path) => {
+                self.say(tr!("lang.saved", path = collapse_home(&path.to_string_lossy())), true);
+                if let Some(x) = self.lang_draft.as_mut() {
+                    x.orig = x.file.clone();
+                }
+                if state.config.lock().unwrap().project.language == d.code {
+                    crate::i18n::reload();
+                }
+            }
+            Err(e) => self.say(tr!("set.save_failed", e = e), false),
+        }
+    }
+
+    fn language(&mut self, ui: &mut egui::Ui, state: &Arc<AppState>) {
+        let active = state.config.lock().unwrap().project.language.clone();
+        let code = self.lang_code.clone().unwrap_or_else(|| active.clone());
+        if self.lang_draft.as_ref().map(|d| d.code != code).unwrap_or(true) {
+            self.lang_draft = Some(Self::load_lang(&code));
+        }
+        let dirty = self.lang_draft.as_ref().map(|d| d.file != d.orig).unwrap_or(false);
+        ui.label(RichText::new(tr!("lang.title")).strong().size(14.0));
+        ui.label(RichText::new(tr!("lang.hint")).size(10.5).color(theme::dim()));
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(tr!("lang.edit"));
+            let langs = crate::i18n::languages();
+            let current = langs.iter().find(|(c, _)| *c == code).map(|(c, n)| format!("{n} ({c})")).unwrap_or_else(|| code.clone());
+            egui::ComboBox::from_id_salt("edit-lang").selected_text(current).width(200.0).show_ui(ui, |ui| {
+                for (c, n) in &langs {
+                    if ui.selectable_label(*c == code, format!("{n} ({c})")).clicked() && !dirty {
+                        self.lang_code = Some(c.clone());
+                    }
+                }
+            });
+            if code == active {
+                ui.label(RichText::new(tr!("lang.in_use")).color(theme::accent()));
+            } else if ui.button(tr!("lang.use")).clicked() {
+                match self.apply_live(state, |p| p.language = code.clone()) {
+                    Ok(()) => crate::i18n::set_language(&code),
+                    Err(e) => self.say(tr!("set.save_failed", e = e), false),
+                }
+            }
+            ui.separator();
+            ui.add(egui::TextEdit::singleline(&mut self.new_code).hint_text(tr!("lang.new_code")).desired_width(90.0));
+            ui.add(egui::TextEdit::singleline(&mut self.new_lang_name).hint_text(tr!("lang.new_name")).desired_width(140.0));
+            if ui.add_enabled(!self.new_code.trim().is_empty() && !dirty, egui::Button::new(tr!("lang.add"))).clicked() {
+                let c = self.new_code.trim().to_string();
+                match crate::i18n::new_language(&c, &self.new_lang_name) {
+                    Ok(_) => {
+                        let name = if self.new_lang_name.trim().is_empty() { c.clone() } else { self.new_lang_name.trim().to_string() };
+                        self.say(tr!("lang.added", name = name), true);
+                        self.lang_code = Some(c);
+                        self.lang_draft = None;
+                        self.new_code.clear();
+                        self.new_lang_name.clear();
+                    }
+                    Err(e) => self.say(e, false),
+                }
+            }
+        });
+        let Some(draft) = self.lang_draft.as_mut() else { return };
+        let total = draft.file.strings.len();
+        let done = draft.file.strings.values().filter(|v| !v.trim().is_empty()).count();
+        let mut save = false;
+        let mut revert = false;
+        ui.horizontal(|ui| {
+            ui.label(tr!("lang.name"));
+            ui.add(egui::TextEdit::singleline(&mut draft.file.name).desired_width(140.0));
+            ui.add(egui::TextEdit::singleline(&mut self.lang_filter).hint_text(tr!("lang.filter")).desired_width(200.0));
+            ui.checkbox(&mut self.lang_missing, tr!("lang.missing_only"));
+            ui.label(RichText::new(tr!("lang.progress", done = done, total = total)).color(theme::muted()));
+        });
+        ui.horizontal(|ui| {
+            let b = egui::Button::new(RichText::new(tr!("set.save")).strong().color(theme::on_accent())).fill(if dirty { theme::accent() } else { Color32::from_gray(70) });
+            save = ui.add_enabled(dirty, b).clicked();
+            revert = ui.add_enabled(dirty, egui::Button::new(tr!("set.revert"))).clicked();
+            let path = crate::i18n::file_path(&draft.code);
+            if path.exists() && ui.button(tr!("set.open_yaml")).clicked() {
+                open_text(&path);
+            }
+            if ui.button(tr!("lang.open_folder")).clicked() {
+                let _ = std::fs::create_dir_all(crate::i18n::dir());
+                let _ = std::process::Command::new("open").arg(crate::i18n::dir()).spawn();
+            }
+            ui.label(RichText::new(collapse_home(&path.to_string_lossy())).size(10.5).color(theme::dim()));
+            if dirty {
+                ui.label(RichText::new(tr!("set.unsaved")).color(theme::waiting()));
+            }
+        });
+        ui.add_space(4.0);
+        let q = self.lang_filter.trim().to_lowercase();
+        let keys: Vec<&'static str> = crate::i18n::keys()
+            .filter(|k| {
+                let v = draft.file.strings.get(*k).map(String::as_str).unwrap_or("");
+                (!self.lang_missing || v.trim().is_empty())
+                    && (q.is_empty() || k.contains(&q) || crate::i18n::english(k).to_lowercase().contains(&q) || v.to_lowercase().contains(&q))
+            })
+            .collect();
+        let row_h = 24.0;
+        let w = ui.available_width();
+        ui.horizontal(|ui| {
+            ui.add_sized([w * 0.22, 16.0], egui::Label::new(RichText::new(tr!("lang.col_key")).color(theme::dim())));
+            ui.add_sized([w * 0.36, 16.0], egui::Label::new(RichText::new(tr!("lang.col_en")).color(theme::dim())));
+            ui.label(RichText::new(tr!("lang.col_text")).color(theme::dim()));
+        });
+        egui::ScrollArea::vertical().id_salt("lang-rows").auto_shrink([false, false]).show_rows(ui, row_h, keys.len(), |ui, range| {
+            for key in &keys[range] {
+                let en = crate::i18n::english(key);
+                ui.horizontal(|ui| {
+                    ui.add_sized([w * 0.22, row_h - 4.0], egui::Label::new(RichText::new(*key).monospace().size(10.0).color(theme::dim())).truncate());
+                    ui.add_sized([w * 0.36, row_h - 4.0], egui::Label::new(RichText::new(en.replace('\n', "⏎")).size(11.0).color(theme::muted())).truncate())
+                        .on_hover_text(en);
+                    let v = draft.file.strings.entry(key.to_string()).or_default();
+                    ui.add(egui::TextEdit::singleline(v).hint_text(en.replace('\n', " ")).desired_width(f32::INFINITY));
+                });
+            }
+        });
+        if revert {
+            draft.file = draft.orig.clone();
+        }
+        if save {
+            self.save_lang(state);
         }
     }
 
@@ -492,10 +915,10 @@ impl SettingsUi {
         let global = claude_dir().join("CLAUDE.md");
         let mut targets: Vec<(String, PathBuf)> = vec![("Global — ~/.claude/CLAUDE.md".into(), global.clone())];
         for (name, dir) in session_dirs(list) {
-            targets.push((format!("Dự án {name} — CLAUDE.md"), dir.join("CLAUDE.md")));
+            targets.push((tr!("md.project", name = name, file = "CLAUDE.md"), dir.join("CLAUDE.md")));
             let local = dir.join("CLAUDE.local.md");
             if local.exists() {
-                targets.push((format!("Dự án {name} — CLAUDE.local.md"), local));
+                targets.push((tr!("md.project", name = name, file = "CLAUDE.local.md"), local));
             }
         }
         let target = self.md_target.clone().filter(|t| targets.iter().any(|(_, p)| p == t)).unwrap_or(global);
@@ -516,32 +939,32 @@ impl SettingsUi {
                     }
                 }
             });
-            let save = egui::Button::new(RichText::new(if self.md_exists { "💾 Lưu" } else { "💾 Tạo file" }).strong().color(Color32::from_rgb(6, 32, 30)))
-                .fill(if dirty || !self.md_exists { MIKU } else { Color32::from_gray(70) });
+            let save = egui::Button::new(RichText::new(if self.md_exists { tr!("set.save") } else { tr!("md.create") }).strong().color(theme::on_accent()))
+                .fill(if dirty || !self.md_exists { theme::accent() } else { Color32::from_gray(70) });
             if ui.add_enabled(dirty || !self.md_exists, save).clicked() {
                 let res = target.parent().map(std::fs::create_dir_all).unwrap_or(Ok(())).and_then(|_| std::fs::write(&target, &self.md_text));
                 match res {
                     Ok(()) => {
                         self.md_orig = self.md_text.clone();
                         self.md_exists = true;
-                        self.say(format!("Đã lưu {}", collapse_home(&target.to_string_lossy())), true);
+                        self.say(tr!("md.saved", path = collapse_home(&target.to_string_lossy())), true);
                     }
-                    Err(e) => self.say(format!("Không lưu được: {e}"), false),
+                    Err(e) => self.say(tr!("set.save_failed", e = e), false),
                 }
             }
-            if ui.button("↺ Đọc lại").clicked() {
+            if ui.button(tr!("md.reload")).clicked() {
                 self.md_loaded = None;
             }
-            if self.md_exists && ui.button("Mở trong editor").clicked() {
+            if self.md_exists && ui.button(tr!("md.open_editor")).clicked() {
                 open_text(&target);
             }
             if dirty {
-                ui.label(RichText::new("● chưa lưu — lưu trước khi đổi file").color(AMBER));
+                ui.label(RichText::new(tr!("md.unsaved")).color(theme::waiting()));
             } else if !self.md_exists {
-                ui.label(RichText::new("chưa có file").color(MUTED));
+                ui.label(RichText::new(tr!("md.no_file")).color(theme::muted()));
             }
         });
-        ui.label(RichText::new("Claude đọc CLAUDE.md khi bắt đầu session — sửa ở đây áp dụng cho session mở sau.").size(10.5).color(DIM));
+        ui.label(RichText::new(tr!("md.hint")).size(10.5).color(theme::dim()));
         ui.add_space(4.0);
         egui::ScrollArea::vertical().id_salt("md-edit").auto_shrink([false, false]).show(ui, |ui| {
             ui.add(
@@ -549,7 +972,7 @@ impl SettingsUi {
                     .code_editor()
                     .desired_width(f32::INFINITY)
                     .desired_rows(32)
-                    .hint_text("# Hướng dẫn cho Claude\n\n- Quy tắc code…"),
+                    .hint_text(tr!("md.placeholder")),
             );
         });
     }
@@ -560,39 +983,39 @@ impl SettingsUi {
             self.items_tab = Some(self.tab);
         }
         let (what, dir, hint) = match self.tab {
-            Tab::Skills => ("skill", claude_dir().join("skills"), "Skill = thư mục có SKILL.md; Claude tự dùng khi mô tả khớp yêu cầu."),
-            Tab::Agents => ("agent", claude_dir().join("agents"), "Subagent = file .md có frontmatter name/description/tools."),
-            _ => ("command", claude_dir().join("commands"), "Slash command = file .md; gọi bằng /tên-file trong Claude."),
+            Tab::Skills => ("skill", claude_dir().join("skills"), tr!("items.hint_skill")),
+            Tab::Agents => ("agent", claude_dir().join("agents"), tr!("items.hint_agent")),
+            _ => ("command", claude_dir().join("commands"), tr!("items.hint_command")),
         };
         ui.horizontal(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text(format!("Lọc {what}…")).desired_width(220.0));
+            ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text(tr!("items.filter", what = what)).desired_width(220.0));
             let q = self.filter.trim().to_lowercase();
             let n = self.items.iter().filter(|i| q.is_empty() || i.name.to_lowercase().contains(&q) || i.description.to_lowercase().contains(&q)).count();
-            ui.label(RichText::new(format!("{n}/{} {what}", self.items.len())).color(MUTED));
-            if ui.button("↻ Quét lại").clicked() {
+            ui.label(RichText::new(format!("{n}/{} {what}", self.items.len())).color(theme::muted()));
+            if ui.button(tr!("items.rescan")).clicked() {
                 self.items_tab = None;
             }
-            if ui.button("📂 Thư mục").clicked() {
+            if ui.button(tr!("items.folder")).clicked() {
                 let _ = std::fs::create_dir_all(&dir);
                 let _ = std::process::Command::new("open").arg(&dir).spawn();
             }
             ui.separator();
-            ui.add(egui::TextEdit::singleline(&mut self.new_name).hint_text(format!("tên-{what}-mới")).desired_width(150.0));
-            if ui.add_enabled(!self.new_name.trim().is_empty(), egui::Button::new(format!("＋ Tạo {what}"))).clicked() {
+            ui.add(egui::TextEdit::singleline(&mut self.new_name).hint_text(tr!("items.new_hint", what = what)).desired_width(150.0));
+            if ui.add_enabled(!self.new_name.trim().is_empty(), egui::Button::new(tr!("items.create", what = what))).clicked() {
                 let name = slug(&self.new_name);
                 let (path, body) = match self.tab {
                     Tab::Skills => (
                         dir.join(&name).join("SKILL.md"),
-                        format!("---\nname: {name}\ndescription: Mô tả ngắn khi nào Claude nên dùng skill này\n---\n\n# {name}\n\nHướng dẫn từng bước cho Claude…\n"),
+                        format!("---\nname: {name}\ndescription: {}\n---\n\n# {name}\n\n{}\n", tr!("items.tpl_skill_desc"), tr!("items.tpl_skill_body")),
                     ),
                     Tab::Agents => (
                         dir.join(format!("{name}.md")),
-                        format!("---\nname: {name}\ndescription: Khi nào nên giao việc cho agent này\ntools: Read, Grep, Glob, Bash\n---\n\nBạn là agent chuyên…\n"),
+                        format!("---\nname: {name}\ndescription: {}\ntools: Read, Grep, Glob, Bash\n---\n\n{}\n", tr!("items.tpl_agent_desc"), tr!("items.tpl_agent_body")),
                     ),
-                    _ => (dir.join(format!("{name}.md")), "---\ndescription: Lệnh này làm gì\n---\n\nNội dung prompt. Dùng $ARGUMENTS để nhận tham số.\n".to_string()),
+                    _ => (dir.join(format!("{name}.md")), format!("---\ndescription: {}\n---\n\n{}\n", tr!("items.tpl_cmd_desc"), tr!("items.tpl_cmd_body"))),
                 };
                 if path.exists() {
-                    self.say(format!("{} đã tồn tại", collapse_home(&path.to_string_lossy())), false);
+                    self.say(tr!("items.exists", path = collapse_home(&path.to_string_lossy())), false);
                 } else {
                     let res = path.parent().map(std::fs::create_dir_all).unwrap_or(Ok(())).and_then(|_| std::fs::write(&path, body));
                     match res {
@@ -600,14 +1023,14 @@ impl SettingsUi {
                             open_text(&path);
                             self.new_name.clear();
                             self.items_tab = None;
-                            self.say(format!("Đã tạo {what} {name}"), true);
+                            self.say(tr!("items.created", what = what, name = name), true);
                         }
-                        Err(e) => self.say(format!("Không tạo được: {e}"), false),
+                        Err(e) => self.say(tr!("items.create_failed", e = e), false),
                     }
                 }
             }
         });
-        ui.label(RichText::new(hint).size(10.5).color(DIM));
+        ui.label(RichText::new(hint).size(10.5).color(theme::dim()));
         ui.add_space(4.0);
         let q = self.filter.trim().to_lowercase();
         egui::ScrollArea::vertical().id_salt("items").auto_shrink([false, false]).show(ui, |ui| {
@@ -615,7 +1038,7 @@ impl SettingsUi {
             for it in self.items.iter().filter(|i| q.is_empty() || i.name.to_lowercase().contains(&q) || i.description.to_lowercase().contains(&q)) {
                 if it.source != last_source {
                     ui.add_space(6.0);
-                    let c = if it.source == "user" { MIKU } else if it.source.starts_with("project") { BLUE } else { PURPLE };
+                    let c = if it.source == "user" { theme::accent() } else if it.source.starts_with("project") { theme::working() } else { theme::special() };
                     ui.label(RichText::new(&it.source).strong().size(11.0).color(c));
                     last_source = it.source.clone();
                 }
@@ -627,13 +1050,13 @@ impl SettingsUi {
                             if ui.small_button("Finder").clicked() {
                                 reveal(&it.path);
                             }
-                            if ui.small_button("Mở").clicked() {
+                            if ui.small_button(tr!("set.open")).clicked() {
                                 open_text(&it.path);
                             }
                         });
                     });
                     if !it.description.is_empty() {
-                        let mut job = egui::text::LayoutJob::simple(it.description.clone(), egui::FontId::proportional(11.0), MUTED, ui.available_width());
+                        let mut job = egui::text::LayoutJob::simple(it.description.clone(), egui::FontId::proportional(11.0), theme::muted(), ui.available_width());
                         job.wrap.max_rows = 2;
                         ui.label(job).on_hover_text(&it.description);
                     }
@@ -648,50 +1071,50 @@ impl SettingsUi {
         let local = claude_dir().join("settings.local.json");
         ui.horizontal(|ui| {
             ui.label(RichText::new("~/.claude/settings.json").strong().size(14.0));
-            if ui.button("Mở trong editor").clicked() {
+            if ui.button(tr!("md.open_editor")).clicked() {
                 open_text(&path);
             }
             if local.exists() && ui.button("settings.local.json").clicked() {
                 open_text(&local);
             }
         });
-        ui.label(RichText::new("Chỉ đọc ở đây để không làm hỏng file — sửa bằng editor. Miku không sửa file này; hook và statusline của Miku gắn qua --settings riêng.").size(10.5).color(DIM));
+        ui.label(RichText::new(tr!("cs.readonly")).size(10.5).color(theme::dim()));
         ui.add_space(6.0);
         let Some(v) = read_json(&path) else {
-            ui.label(RichText::new("Không đọc được settings.json").color(MUTED));
+            ui.label(RichText::new(tr!("cs.unreadable")).color(theme::muted()));
             return;
         };
         egui::ScrollArea::vertical().id_salt("cs").auto_shrink([false, false]).show(ui, |ui| {
             egui::Grid::new("cs-grid").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
                 for key in ["model", "outputStyle", "theme", "defaultMode", "includeCoAuthoredBy", "cleanupPeriodDays"] {
                     if let Some(x) = v.get(key) {
-                        ui.label(RichText::new(key).color(MUTED));
+                        ui.label(RichText::new(key).color(theme::muted()));
                         ui.label(RichText::new(x.to_string().trim_matches('"').to_string()).monospace());
                         ui.end_row();
                     }
                 }
                 if let Some(cmd) = v.get("statusLine").and_then(|s| s.get("command")).and_then(Value::as_str) {
-                    ui.label(RichText::new("statusLine").color(MUTED));
+                    ui.label(RichText::new("statusLine").color(theme::muted()));
                     ui.label(RichText::new(cmd).monospace().size(11.0));
                     ui.end_row();
                 }
                 if let Some(env) = v.get("env").and_then(Value::as_object) {
-                    ui.label(RichText::new("env").color(MUTED));
-                    ui.label(RichText::new(env.keys().cloned().collect::<Vec<_>>().join(", ")).monospace().size(11.0)).on_hover_text("Chỉ hiện tên biến, không hiện giá trị");
+                    ui.label(RichText::new("env").color(theme::muted()));
+                    ui.label(RichText::new(env.keys().cloned().collect::<Vec<_>>().join(", ")).monospace().size(11.0)).on_hover_text(tr!("cs.env_tip"));
                     ui.end_row();
                 }
             });
             ui.add_space(6.0);
             if let Some(p) = v.get("enabledPlugins").and_then(Value::as_object) {
                 let on: Vec<&String> = p.iter().filter(|(_, x)| x.as_bool().unwrap_or(false)).map(|(k, _)| k).collect();
-                egui::CollapsingHeader::new(format!("🧩 Plugin đang bật ({})", on.len())).id_salt("cs-plugins").show(ui, |ui| {
+                egui::CollapsingHeader::new(tr!("cs.plugins", n = on.len())).id_salt("cs-plugins").show(ui, |ui| {
                     for k in on {
                         ui.label(RichText::new(k).monospace().size(11.0));
                     }
                 });
             }
             if let Some(h) = v.get("hooks").and_then(Value::as_object) {
-                egui::CollapsingHeader::new(format!("🪝 Hooks ({} sự kiện)", h.len())).id_salt("cs-hooks").show(ui, |ui| {
+                egui::CollapsingHeader::new(tr!("cs.hooks", n = h.len())).id_salt("cs-hooks").show(ui, |ui| {
                     for (ev, arr) in h {
                         let cmds: Vec<String> = arr
                             .as_array()
@@ -702,7 +1125,7 @@ impl SettingsUi {
                             .collect();
                         ui.label(RichText::new(format!("{ev} · {}", cmds.len())).strong().size(11.5));
                         for c in cmds {
-                            ui.label(RichText::new(format!("   {c}")).monospace().size(10.5).color(MUTED));
+                            ui.label(RichText::new(format!("   {c}")).monospace().size(10.5).color(theme::muted()));
                         }
                     }
                 });
@@ -721,8 +1144,8 @@ impl SettingsUi {
                 }
             }
             ui.add_space(10.0);
-            ui.label(RichText::new("Miku gắn thêm (chỉ cho session mở trong app)").strong());
-            ui.label(RichText::new(collapse_home(&state.settings_path.to_string_lossy())).monospace().size(10.5).color(DIM));
+            ui.label(RichText::new(tr!("cs.avatar")).strong());
+            ui.label(RichText::new(collapse_home(&state.settings_path.to_string_lossy())).monospace().size(10.5).color(theme::dim()));
         });
     }
 
@@ -766,12 +1189,12 @@ impl SettingsUi {
             }
         }
         ui.label(RichText::new("MCP server").strong().size(14.0));
-        ui.label(RichText::new("Chỉ hiện tên, loại và lệnh/URL — không hiện env hay header (có thể chứa token). Thêm server: claude mcp add …").size(10.5).color(DIM));
+        ui.label(RichText::new(tr!("mcp.hint")).size(10.5).color(theme::dim()));
         ui.add_space(6.0);
         egui::ScrollArea::vertical().id_salt("mcp").auto_shrink([false, false]).show(ui, |ui| {
             for (title, file, list) in sections {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("{title} · {}", list.len())).strong().color(MIKU));
+                    ui.label(RichText::new(format!("{title} · {}", list.len())).strong().color(theme::accent()));
                     if let Some(f) = &file {
                         if ui.small_button("Finder").clicked() {
                             reveal(f);
@@ -779,14 +1202,14 @@ impl SettingsUi {
                     }
                 });
                 if list.is_empty() {
-                    ui.label(RichText::new("   (trống)").color(MUTED));
+                    ui.label(RichText::new(tr!("mcp.empty")).color(theme::muted()));
                 }
                 for (name, kind, target) in list {
                     ui.horizontal(|ui| {
                         ui.add_space(10.0);
                         ui.label(RichText::new(name).strong());
-                        ui.label(RichText::new(kind).size(10.5).color(PURPLE));
-                        ui.add(egui::Label::new(RichText::new(target).monospace().size(10.5).color(MUTED)).truncate());
+                        ui.label(RichText::new(kind).size(10.5).color(theme::special()));
+                        ui.add(egui::Label::new(RichText::new(target).monospace().size(10.5).color(theme::muted())).truncate());
                     });
                 }
                 ui.add_space(8.0);

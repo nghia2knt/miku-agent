@@ -1,7 +1,11 @@
+#[macro_use]
+mod i18n;
+mod autostart;
 mod config;
 mod feed;
 mod fonts;
 mod hooks;
+mod links;
 mod mood;
 mod notify;
 mod plan;
@@ -10,6 +14,7 @@ mod projects;
 mod sessions;
 mod settings;
 mod term;
+mod theme;
 mod transcript;
 mod ui;
 mod usage;
@@ -28,6 +33,7 @@ struct Shell {
     _hotkeys: Option<GlobalHotKeyManager>,
     title: Option<String>,
     pinned: u32,
+    lang_gen: u64,
 }
 
 impl eframe::App for Shell {
@@ -41,6 +47,14 @@ impl eframe::App for Shell {
             self.pinned += 1;
         }
         self.app.ui(ui, frame);
+        let gen = i18n::generation();
+        if gen != self.lang_gen {
+            self.lang_gen = gen;
+            if let (Some(t), Some(menu)) = (&self.tray, build_menu(&self.app.state)) {
+                t.set_menu(Some(Box::new(menu)));
+                let _ = t.set_tooltip(Some(tr!("tray.tooltip")));
+            }
+        }
         if self.title != self.app.tray_title {
             self.title = self.app.tray_title.clone();
             if let Some(t) = &self.tray {
@@ -50,43 +64,48 @@ impl eframe::App for Shell {
     }
 }
 
-fn build_tray(state: &sessions::AppState) -> Option<TrayIcon> {
+fn build_menu(state: &sessions::AppState) -> Option<Menu> {
     let cfg = state.config.lock().unwrap().clone();
     let menu = Menu::new();
     let items: Vec<Box<dyn tray_icon::menu::IsMenuItem>> = vec![
-        Box::new(MenuItem::with_id("open", "Mở giao diện lớn", true, None)),
-        Box::new(MenuItem::with_id("chat", "Bật/tắt chat Miku  (⌘⇧M)", true, None)),
-        Box::new(MenuItem::with_id("new", "Session mới…", true, None)),
-        Box::new(MenuItem::with_id("settings", "Cài đặt…", true, None)),
+        Box::new(MenuItem::with_id("open", tr!("tray.open"), true, None)),
+        Box::new(MenuItem::with_id("chat", tr!("tray.chat"), true, None)),
+        Box::new(MenuItem::with_id("new", tr!("tray.new"), true, None)),
+        Box::new(MenuItem::with_id("settings", tr!("tray.settings"), true, None)),
         Box::new(PredefinedMenuItem::separator()),
-        Box::new(CheckMenuItem::with_id("sound", "Âm thanh khi xong", true, cfg.sound, None)),
-        Box::new(CheckMenuItem::with_id("notify", "Thông báo macOS", true, cfg.notify, None)),
+        Box::new(CheckMenuItem::with_id("sound", tr!("tray.sound"), true, cfg.sound, None)),
+        Box::new(CheckMenuItem::with_id("notify", tr!("tray.notify"), true, cfg.notify, None)),
         Box::new(PredefinedMenuItem::separator()),
-        Box::new(MenuItem::with_id("avatar", "Đổi ảnh avatar…", true, None)),
-        Box::new(MenuItem::with_id("avatar_reset", "Ảnh avatar mặc định", true, None)),
+        Box::new(MenuItem::with_id("avatar", tr!("tray.avatar"), true, None)),
+        Box::new(MenuItem::with_id("avatar_reset", tr!("tray.avatar_reset"), true, None)),
         Box::new(Submenu::with_items(
-            "Kích thước avatar",
+            tr!("tray.size"),
             true,
             &[
-                &MenuItem::with_id("size_s", "Nhỏ", true, None),
-                &MenuItem::with_id("size_m", "Vừa", true, None),
-                &MenuItem::with_id("size_l", "Lớn", true, None),
+                &MenuItem::with_id("size_s", tr!("tray.size_s"), true, None),
+                &MenuItem::with_id("size_m", tr!("tray.size_m"), true, None),
+                &MenuItem::with_id("size_l", tr!("tray.size_l"), true, None),
             ],
         )
         .ok()?),
-        Box::new(MenuItem::with_id("recenter", "Đưa avatar về góc màn hình", true, None)),
+        Box::new(MenuItem::with_id("recenter", tr!("tray.recenter"), true, None)),
         Box::new(PredefinedMenuItem::separator()),
-        Box::new(MenuItem::with_id("quit", "Thoát Miku Agent", true, None)),
+        Box::new(MenuItem::with_id("quit", tr!("tray.quit"), true, None)),
     ];
     for it in &items {
         menu.append(it.as_ref()).ok()?;
     }
+    Some(menu)
+}
+
+fn build_tray(state: &sessions::AppState) -> Option<TrayIcon> {
+    let menu = build_menu(state)?;
     let img = image::load_from_memory(include_bytes!("../assets/tray.png")).ok()?.to_rgba8();
     let icon = tray_icon::Icon::from_rgba(img.as_raw().clone(), img.width(), img.height()).ok()?;
     TrayIconBuilder::new()
         .with_id("main")
         .with_icon(icon)
-        .with_tooltip("Miku Agent — click: giao diện lớn · chuột phải: menu")
+        .with_tooltip(tr!("tray.tooltip"))
         .with_menu(Box::new(menu))
         .with_menu_on_left_click(false)
         .build()
@@ -95,6 +114,13 @@ fn build_tray(state: &sessions::AppState) -> Option<TrayIcon> {
 
 fn main() -> eframe::Result {
     let state = sessions::AppState::new();
+    {
+        let p = state.config.lock().unwrap().project.clone();
+        i18n::set_language(&p.language);
+        i18n::set_avatar_name(&p.avatar_name);
+        theme::set(&p.theme);
+        autostart::sync(p.launch_at_login);
+    }
     if let Err(e) = hooks::write_settings(&state.settings_path) {
         eprintln!("cannot write hook settings: {e}");
     }
@@ -104,10 +130,10 @@ fn main() -> eframe::Result {
     sessions::restore(&state);
     hooks::start_watcher(state.clone());
 
-    let scale = state.config.lock().unwrap().avatar_scale as f32;
+    let scale = state.config.lock().unwrap().project.avatar_scale as f32;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Miku")
+            .with_title(ui::AVATAR_WINDOW)
             .with_inner_size(ui::COMPACT * scale)
             .with_decorations(false)
             .with_transparent(true)
@@ -119,13 +145,13 @@ fn main() -> eframe::Result {
     };
 
     eframe::run_native(
-        "Miku Agent",
+        "Ani Agent",
         options,
         Box::new(move |cc| {
             platform::setup();
             let ctx = cc.egui_ctx.clone();
             ctx.set_zoom_factor(scale);
-            ctx.set_visuals(egui::Visuals::dark());
+            ctx.set_visuals(theme::visuals());
             fonts::install(&ctx);
             let cmds: CmdQueue = Arc::new(Mutex::new(Vec::new()));
 
@@ -184,7 +210,7 @@ fn main() -> eframe::Result {
 
             let tray = build_tray(&state);
             let app = MikuApp::new(state.clone(), cmds, &ctx);
-            Ok(Box::new(Shell { app, tray, _hotkeys: hotkeys, title: None, pinned: 0 }))
+            Ok(Box::new(Shell { app, tray, _hotkeys: hotkeys, title: None, pinned: 0, lang_gen: i18n::generation() }))
         }),
     )
 }

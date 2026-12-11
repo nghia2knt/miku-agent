@@ -120,7 +120,7 @@ fn handle(state: &Arc<AppState>, sid: &str, ev: &str, p: &Value) {
                 s.tool_count = 0;
                 s.skill = None;
                 s.last_prompt = str_field(p, "prompt").map(|t| shorten(&t, 300));
-                s.activity = Some("Đang suy nghĩ…".into());
+                s.activity = Some(tr!("detail.thinking"));
                 s.turn_started_at = Some(now_ms());
             }
             "PreToolUse" => {
@@ -148,7 +148,7 @@ fn handle(state: &Arc<AppState>, sid: &str, ev: &str, p: &Value) {
                 }
             }
             "Notification" => {
-                let msg = str_field(p, "message").unwrap_or_else(|| "Claude cần bạn".into());
+                let msg = str_field(p, "message").unwrap_or_else(|| tr!("hook.needs_you"));
                 let idle_ping = msg.to_lowercase().contains("waiting for your input");
                 if !(idle_ping && matches!(s.status, Status::Done | Status::Idle)) {
                     s.status = Status::NeedsInput;
@@ -190,8 +190,8 @@ fn handle(state: &Arc<AppState>, sid: &str, ev: &str, p: &Value) {
         "Notification" if info.status == Status::NeedsInput => {
             let msg = info.notice.clone().unwrap_or_default();
             push_chat(state, sid, "system", msg.clone());
-            state.say(format!("{label} đang chờ bạn nè: {msg}"), "attention", Some(info.id.clone()));
-            notify::send(&format!("🟡 {label} cần bạn"), &msg, sid, cfg.sound, cfg.notify);
+            state.say(tr!("hook.say_waiting", label = label, msg = msg), "attention", Some(info.id.clone()));
+            notify::send(&tr!("hook.notify_waiting", label = label), &msg, sid, cfg.sound, cfg.notify);
         }
         "Stop" => {
             let st = state.clone();
@@ -221,21 +221,21 @@ fn handle(state: &Arc<AppState>, sid: &str, ev: &str, p: &Value) {
                     })
                     .unwrap_or(info);
                 let snippet = info.last_message.as_deref().map(|m| shorten(m, 140)).unwrap_or_default();
-                st.say(format!("{label} xong rồi nè! ✨"), "done", Some(id.clone()));
-                notify::send(&format!("✅ {label} xong rồi"), &snippet, &id, cfg.sound, cfg.notify);
+                st.say(tr!("hook.say_done", label = label), "done", Some(id.clone()));
+                notify::send(&tr!("hook.notify_done", label = label), &snippet, &id, cfg.sound, cfg.notify);
             });
         }
         _ => {}
     }
 }
 
-fn detect_prompt(text: &str) -> Option<&'static str> {
+fn detect_prompt(text: &str) -> Option<String> {
     let t = text.to_lowercase();
     if t.contains("do you trust") || t.contains("trust the files") || t.contains("trust this folder") {
-        return Some("Claude hỏi: có tin tưởng thư mục này không? Bấm 1 hoặc Enter để đồng ý");
+        return Some(tr!("hook.trust"));
     }
     if t.contains("esc to cancel") || t.contains("enter to confirm") || t.contains("do you want to proceed") {
-        return Some("Claude đang hỏi trong terminal — xem màn hình bên dưới");
+        return Some(tr!("hook.terminal_prompt"));
     }
     None
 }
@@ -251,7 +251,7 @@ fn check_screens(state: &Arc<AppState>) -> bool {
         let text = screen_text(state, &s.id).unwrap_or_default();
         let detected = detect_prompt(&text).or_else(|| {
             (s.status == Status::Starting && now_ms() - s.started_at > START_TIMEOUT_MS)
-                .then_some("Claude chưa sẵn sàng — xem màn hình terminal bên dưới")
+                .then(|| tr!("hook.not_ready"))
         });
         match (detected, s.screen_prompt) {
             (Some(msg), false) => {
@@ -264,12 +264,12 @@ fn check_screens(state: &Arc<AppState>) -> bool {
                 });
                 let label = format!("#{} {}", s.slot, s.name);
                 push_chat(state, &s.id, "system", msg.to_string());
-                state.say(format!("{label} đang chờ bạn nè: {msg}"), "attention", Some(s.id.clone()));
+                state.say(tr!("hook.say_waiting", label = label, msg = msg), "attention", Some(s.id.clone()));
                 let cfg = state.config.lock().unwrap().clone();
-                notify::send(&format!("🟡 {label} cần bạn"), msg, &s.id, cfg.sound, cfg.notify);
+                notify::send(&tr!("hook.notify_waiting", label = label), &msg, &s.id, cfg.sound, cfg.notify);
                 changed = true;
             }
-            (Some(msg), true) if s.notice.as_deref() != Some(msg) => {
+            (Some(msg), true) if s.notice.as_deref() != Some(msg.as_str()) => {
                 state.update(&s.id, |x| x.notice = Some(msg.to_string()));
                 changed = true;
             }
@@ -305,7 +305,7 @@ fn check_transcripts(state: &AppState) -> bool {
             if tail.interrupted && x.status == Status::Working {
                 x.status = Status::Idle;
                 x.activity = None;
-                x.notice = Some("Đã dừng (interrupt)".into());
+                x.notice = Some(tr!("hook.interrupted"));
                 x.turn_started_at = None;
                 changed = true;
             }

@@ -6,22 +6,13 @@ use eframe::egui::{
     self, text::LayoutJob, Align, Color32, CornerRadius, FontId, Frame, Key, Layout, Margin, Modifiers, Pos2, Rect, RichText,
     Sense, Stroke, TextFormat, TextureHandle, Vec2, ViewportCommand,
 };
+use crate::theme;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-pub const MIKU: Color32 = Color32::from_rgb(57, 197, 187);
-const RED: Color32 = Color32::from_rgb(255, 59, 92);
-const AMBER: Color32 = Color32::from_rgb(255, 176, 32);
-const BLUE: Color32 = Color32::from_rgb(79, 140, 255);
-const PURPLE: Color32 = Color32::from_rgb(176, 124, 255);
-const GREEN: Color32 = Color32::from_rgb(76, 210, 138);
-const GRAY: Color32 = Color32::from_rgb(138, 151, 166);
-const TEXT: Color32 = Color32::from_rgb(223, 232, 240);
-const MUTED: Color32 = Color32::from_rgb(135, 150, 166);
-const DIM: Color32 = Color32::from_rgb(95, 111, 128);
-const GLASS: Color32 = Color32::from_rgba_premultiplied(11, 16, 23, 242);
 
+pub const AVATAR_WINDOW: &str = "Ani";
 pub const COMPACT: Vec2 = Vec2::new(450.0, 250.0);
 pub const EXPANDED: Vec2 = Vec2::new(600.0, 700.0);
 const KEYS: [(&str, &str); 7] = [("1", "1"), ("2", "2"), ("3", "3"), ("↑", "\x1b[A"), ("↓", "\x1b[B"), ("Enter", "\r"), ("Esc", "\x1b")];
@@ -51,6 +42,7 @@ enum SessAction {
     Rename(String),
     Reveal,
     CopyPath,
+    VsCode,
     Close,
 }
 
@@ -96,16 +88,18 @@ pub struct MikuApp {
     bubble: (String, f64, String),
     panel_settings: bool,
     settings: crate::settings::SettingsUi,
+    open_link: Option<crate::links::Target>,
+    theme_gen: u64,
 }
 
 fn status_color(s: &SessionInfo) -> Color32 {
     match s.status {
-        Status::Starting | Status::Exited => GRAY,
-        Status::Idle => MIKU,
-        Status::Done if s.unseen => RED,
-        Status::Done => MIKU,
-        Status::Working => BLUE,
-        Status::NeedsInput => AMBER,
+        Status::Starting | Status::Exited => theme::muted(),
+        Status::Idle => theme::accent(),
+        Status::Done if s.unseen => theme::alert(),
+        Status::Done => theme::accent(),
+        Status::Working => theme::working(),
+        Status::NeedsInput => theme::waiting(),
     }
 }
 
@@ -214,13 +208,47 @@ fn code_block(ui: &mut egui::Ui, text: &str, color: Color32) {
         });
 }
 
-fn markdown(ui: &mut egui::Ui, text: &str) {
+fn linked_text(ui: &mut egui::Ui, text: &str, size: f32, color: Color32, cwd: &str, clicked: &mut Option<crate::links::Target>) {
+    let links = crate::links::find(text, cwd);
+    if links.is_empty() {
+        ui.add(egui::Label::new(inline_job(text, size, color)).wrap());
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        let mut pos = 0;
+        for (r, target) in links {
+            let (mut a, mut b) = (r.start, r.end);
+            if text[..a].ends_with('`') && text[b..].starts_with('`') {
+                a -= 1;
+                b += 1;
+            }
+            if a < pos {
+                continue;
+            }
+            if a > pos {
+                ui.add(egui::Label::new(inline_job(&text[pos..a], size, color)).wrap());
+            }
+            let link = egui::Label::new(RichText::new(&text[r]).font(FontId::monospace(size - 1.0)).color(theme::link()).underline()).sense(Sense::click());
+            let resp = ui.add(link).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(format!("{}\n{}", target.label(), tr!("link.tip")));
+            if resp.clicked() {
+                *clicked = Some(target);
+            }
+            pos = b;
+        }
+        if pos < text.len() {
+            ui.add(egui::Label::new(inline_job(&text[pos..], size, color)).wrap());
+        }
+    });
+}
+
+fn markdown(ui: &mut egui::Ui, text: &str, cwd: &str, clicked: &mut Option<crate::links::Target>) {
     let mut in_code = false;
     let mut code = String::new();
     let mut para = String::new();
-    let flush = |ui: &mut egui::Ui, para: &mut String| {
+    let flush = |ui: &mut egui::Ui, para: &mut String, clicked: &mut Option<crate::links::Target>| {
         if !para.trim().is_empty() {
-            ui.add(egui::Label::new(inline_job(para.trim_end(), 12.0, TEXT)).wrap());
+            linked_text(ui, para.trim_end(), 12.0, theme::text(), cwd, clicked);
         }
         para.clear();
     };
@@ -230,7 +258,7 @@ fn markdown(ui: &mut egui::Ui, text: &str) {
                 code_block(ui, code.trim_end(), Color32::from_rgb(212, 221, 230));
                 code.clear();
             } else {
-                flush(ui, &mut para);
+                flush(ui, &mut para, clicked);
             }
             in_code = !in_code;
             continue;
@@ -242,16 +270,16 @@ fn markdown(ui: &mut egui::Ui, text: &str) {
         }
         let t = line.trim_start();
         if t.starts_with('|') {
-            flush(ui, &mut para);
-            code_block(ui, line, MUTED);
+            flush(ui, &mut para, clicked);
+            code_block(ui, line, theme::muted());
         } else if let Some(h) = t.strip_prefix("#").map(|h| h.trim_start_matches('#').trim()) {
-            flush(ui, &mut para);
+            flush(ui, &mut para, clicked);
             ui.label(RichText::new(h).strong().color(Color32::WHITE).size(12.5));
         } else if let Some(item) = t.strip_prefix("- ").or_else(|| t.strip_prefix("* ")) {
-            flush(ui, &mut para);
-            ui.add(egui::Label::new(inline_job(&format!("  • {item}"), 12.0, TEXT)).wrap());
+            flush(ui, &mut para, clicked);
+            linked_text(ui, &format!("  • {item}"), 12.0, theme::text(), cwd, clicked);
         } else if t.is_empty() {
-            flush(ui, &mut para);
+            flush(ui, &mut para, clicked);
         } else {
             para.push_str(line);
             para.push('\n');
@@ -260,7 +288,7 @@ fn markdown(ui: &mut egui::Ui, text: &str) {
     if in_code {
         code_block(ui, code.trim_end(), Color32::from_rgb(212, 221, 230));
     }
-    flush(ui, &mut para);
+    flush(ui, &mut para, clicked);
 }
 
 impl MikuApp {
@@ -291,6 +319,8 @@ impl MikuApp {
             bubble: (String::new(), 0.0, String::new()),
             panel_settings: false,
             settings: crate::settings::SettingsUi::new(),
+            open_link: None,
+            theme_gen: theme::generation(),
             hist: None,
             panel_open: false,
             panel_id: None,
@@ -305,13 +335,13 @@ impl MikuApp {
             app.open_settings(crate::settings::Tab::Projects);
         }
         let title = app.state.config.lock().unwrap().project.user_title.clone();
-        app.state.say(crate::mood::address("Chào anh! ⌘⇧M để chat với em nha ✨", &title), "info", None);
+        app.state.say(crate::mood::address(&tr!("mood.greet"), &title), "info", None);
         app
     }
 
     fn reload_avatar(&mut self, ctx: &egui::Context) {
-        let custom = self.state.config.lock().unwrap().avatar_path.clone();
-        let bytes = custom.and_then(|p| std::fs::read(p).ok());
+        let custom = self.state.config.lock().unwrap().project.avatar_image.clone();
+        let bytes = Some(custom).filter(|p| !p.trim().is_empty()).and_then(|p| std::fs::read(crate::config::expand_home(&p)).ok());
         self.avatar = bytes
             .as_deref()
             .and_then(|b| load_texture(ctx, b))
@@ -319,7 +349,7 @@ impl MikuApp {
     }
 
     fn scale(&self) -> f32 {
-        self.state.config.lock().unwrap().avatar_scale as f32
+        self.state.config.lock().unwrap().project.avatar_scale as f32
     }
 
     fn err(&mut self, msg: impl Into<String>) {
@@ -407,8 +437,8 @@ impl MikuApp {
                 let sub = self.state.config.lock().unwrap().project.workspace.clone();
                 let path = crate::projects::workspace(&self.state).ok();
                 vec![
-                    PickItem { label: "💬 Workspace tự do".into(), sub, path, other: false },
-                    PickItem { label: "📁 Thư mục khác…".into(), sub: "⌘⇧O · chọn bằng Finder".into(), path: None, other: true },
+                    PickItem { label: tr!("picker.free_ws"), sub, path, other: false },
+                    PickItem { label: tr!("picker.other"), sub: tr!("picker.other_sub"), path: None, other: true },
                 ]
             }
             key => {
@@ -419,8 +449,8 @@ impl MikuApp {
                     .filter(|(n, _)| ok(n))
                     .map(|(n, p)| PickItem { label: n.clone(), sub: String::new(), path: Some(p.clone()), other: false })
                     .collect();
-                if ok(&g.1) || ok("toàn bộ") {
-                    v.push(PickItem { label: format!("Toàn bộ {}", g.1), sub: home(&g.2), path: Some(g.2.clone()), other: false });
+                if ok(&g.1) || ok(&tr!("picker.all_word")) {
+                    v.push(PickItem { label: tr!("picker.whole", name = g.1), sub: home(&g.2), path: Some(g.2.clone()), other: false });
                 }
                 v
             }
@@ -441,7 +471,7 @@ impl MikuApp {
     }
 
     fn pick_other(&mut self) {
-        let dir = rfd::FileDialog::new().set_title("Chọn thư mục cho session Claude").pick_folder();
+        let dir = rfd::FileDialog::new().set_title(tr!("picker.choose_dir")).pick_folder();
         crate::platform::activate();
         if let Some(d) = dir {
             self.start_session(d.to_string_lossy().to_string());
@@ -492,13 +522,13 @@ impl MikuApp {
         match key {
             "recent" => {
                 let n = self.state.config.lock().unwrap().recent_dirs.len();
-                ("🕘 Gần đây".into(), format!("{n} thư mục mở gần nhất"), TEXT)
+                (tr!("picker.recent"), tr!("picker.recent_sub", n = n), theme::text())
             }
-            "free" => ("💬 Tự do".into(), "workspace riêng hoặc chọn thư mục bất kỳ".into(), MIKU),
-            "settings" => ("⚙ Cấu hình dự án…".into(), "thêm / sửa nhóm dự án trong giao diện lớn".into(), MUTED),
+            "free" => (tr!("picker.free"), tr!("picker.free_sub"), theme::accent()),
+            "settings" => (tr!("picker.settings"), tr!("picker.settings_sub"), theme::muted()),
             k => match self.projects.iter().find(|g| g.0 == k) {
-                Some(g) => (g.1.clone(), format!("{} repo · {}", g.4.len(), home(&g.2)), g.3),
-                None => (k.to_string(), String::new(), TEXT),
+                Some(g) => (g.1.clone(), tr!("picker.group_sub", n = g.4.len(), path = home(&g.2)), g.3),
+                None => (k.to_string(), String::new(), theme::text()),
             },
         }
     }
@@ -534,7 +564,7 @@ impl MikuApp {
             if d.to_lowercase().contains(&q) && seen.insert(d.clone()) {
                 let name = d.rsplit('/').next().unwrap_or(d).to_string();
                 let it = PickItem { label: name.clone(), sub: home(d), path: Some(d.clone()), other: false };
-                rows.push((name, home(d), TEXT, Err(it)));
+                rows.push((name, home(d), theme::text(), Err(it)));
             }
         }
         rows
@@ -592,20 +622,25 @@ impl MikuApp {
                     std::process::exit(0);
                 }
                 Cmd::ChangeAvatar => {
-                    if let Some(p) = rfd::FileDialog::new().add_filter("Ảnh", &["png", "jpg", "jpeg"]).pick_file() {
-                        self.state.config.lock().unwrap().avatar_path = Some(p.to_string_lossy().to_string());
-                        self.state.save_config();
+                    if let Some(p) = rfd::FileDialog::new().add_filter(tr!("dialog.image"), &["png", "jpg", "jpeg"]).pick_file() {
+                        let path = crate::config::collapse_home(&p.to_string_lossy());
+                        if let Err(e) = self.state.update_project(|c| c.avatar_image = path) {
+                            self.err(e);
+                        }
                         self.reload_avatar(ctx);
                     }
                 }
                 Cmd::ResetAvatar => {
-                    self.state.config.lock().unwrap().avatar_path = None;
-                    self.state.save_config();
+                    if let Err(e) = self.state.update_project(|c| c.avatar_image.clear()) {
+                        self.err(e);
+                    }
                     self.reload_avatar(ctx);
                 }
                 Cmd::Scale(s) => {
-                    self.state.config.lock().unwrap().avatar_scale = s as f64;
-                    self.state.save_config();
+                    if let Err(e) = self.state.update_project(|c| c.avatar_scale = s as f64) {
+                        self.err(e);
+                    }
+                    let s = self.scale();
                     ctx.set_zoom_factor(s);
                     self.resize_window(ctx, if self.chat_open { EXPANDED } else { COMPACT });
                 }
@@ -763,7 +798,7 @@ impl MikuApp {
                     self.error = None;
                 } else {
                     self.close_armed = Some(Instant::now());
-                    self.err(format!("Nhấn ⌘⇧W lần nữa để đóng session #{} {}", s.slot, s.name));
+                    self.err(tr!("chat.close_confirm", slot = s.slot, name = s.name));
                 }
             }
         }
@@ -774,21 +809,21 @@ impl MikuApp {
         let mut act = None;
         let shown = egui::Popup::context_menu(r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
             ui.set_min_width(210.0);
-            ui.label(RichText::new(format!("#{} {}", s.slot, s.name)).strong().size(11.5).color(MIKU));
-            ui.add(egui::Label::new(RichText::new(home(&s.cwd)).size(10.0).color(DIM)).truncate());
+            ui.label(RichText::new(format!("#{} {}", s.slot, s.name)).strong().size(11.5).color(theme::accent()));
+            ui.add(egui::Label::new(RichText::new(home(&s.cwd)).size(10.0).color(theme::dim())).truncate());
             ui.separator();
-            if ui.button("💬 Mở chat").clicked() {
+            if ui.button(tr!("menu.open_chat")).clicked() {
                 act = Some(SessAction::OpenChat);
             }
-            if ui.button("⤢ Mở giao diện lớn").clicked() {
+            if ui.button(tr!("menu.open_panel")).clicked() {
                 act = Some(SessAction::OpenPanel);
             }
-            if ui.add_enabled(s.status == Status::Working, egui::Button::new("⏹ Dừng (Esc)")).clicked() {
+            if ui.add_enabled(s.status == Status::Working, egui::Button::new(tr!("menu.stop"))).clicked() {
                 act = Some(SessAction::Stop);
             }
             match &mut self.menu_rename {
                 Some((id, buf)) if *id == s.id => {
-                    let te = ui.add(egui::TextEdit::singleline(buf).hint_text("Tên session").desired_width(f32::INFINITY));
+                    let te = ui.add(egui::TextEdit::singleline(buf).hint_text(tr!("menu.rename_hint")).desired_width(f32::INFINITY));
                     if !te.has_focus() && !te.lost_focus() {
                         te.request_focus();
                     }
@@ -797,23 +832,26 @@ impl MikuApp {
                     }
                 }
                 _ => {
-                    if ui.button("✎ Đổi tên…").clicked() {
+                    if ui.button(tr!("menu.rename")).clicked() {
                         self.menu_rename = Some((s.id.clone(), s.name.clone()));
                         self.menu_confirm = None;
                     }
                 }
             }
-            if ui.button("📂 Mở thư mục trong Finder").clicked() {
+            if ui.button(tr!("menu.reveal")).clicked() {
                 act = Some(SessAction::Reveal);
             }
-            if ui.button("⧉ Copy đường dẫn").clicked() {
+            if ui.button(tr!("menu.copy_path")).clicked() {
                 act = Some(SessAction::CopyPath);
+            }
+            if ui.button(tr!("menu.vscode")).clicked() {
+                act = Some(SessAction::VsCode);
             }
             ui.separator();
             let busy = matches!(s.status, Status::Working | Status::NeedsInput);
             let armed = self.menu_confirm.as_deref() == Some(s.id.as_str());
-            let label = if armed { "✕ Bấm lần nữa để đóng (Claude đang chạy)" } else { "✕ Đóng session" };
-            if ui.button(RichText::new(label).color(RED)).clicked() {
+            let label = if armed { tr!("menu.close_armed") } else { tr!("menu.close") };
+            if ui.button(RichText::new(label).color(theme::alert())).clicked() {
                 if busy && !armed {
                     self.menu_confirm = Some(s.id.clone());
                 } else {
@@ -858,7 +896,14 @@ impl MikuApp {
             SessAction::Reveal => {
                 if let Some(s) = self.state.list().into_iter().find(|s| s.id == id) {
                     if let Err(e) = std::process::Command::new("open").arg(&s.cwd).spawn() {
-                        self.err(format!("Không mở được thư mục: {e}"));
+                        self.err(tr!("err.open_dir", e = e));
+                    }
+                }
+            }
+            SessAction::VsCode => {
+                if let Some(s) = self.state.list().into_iter().find(|s| s.id == id) {
+                    if let Err(e) = crate::links::open_folder(std::path::Path::new(&s.cwd)) {
+                        self.err(tr!("err.vscode", e = e));
                     }
                 }
             }
@@ -925,7 +970,7 @@ impl MikuApp {
         if alerts > 0 {
             let all_amber = list.iter().filter(|s| s.alert()).all(|s| s.status == Status::NeedsInput);
             let c = Pos2::new(img_area.max.x - 34.0, img_area.min.y + 16.0);
-            p.circle(c, 11.0, if all_amber { AMBER } else { RED }, Stroke::new(2.0, Color32::WHITE));
+            p.circle(c, 11.0, if all_amber { theme::waiting() } else { theme::alert() }, Stroke::new(2.0, Color32::WHITE));
             p.text(c, egui::Align2::CENTER_CENTER, alerts.to_string(), FontId::proportional(12.0), Color32::WHITE);
         }
         const MAX_CHIPS: usize = 6;
@@ -935,7 +980,7 @@ impl MikuApp {
         if overflow {
             let c = Pos2::new(fig.center().x + (shown_n as f32 - (n - 1.0) / 2.0) * 26.0, fig.max.y - 13.0);
             let rest = &list[shown_n..];
-            let color = if rest.iter().any(|s| s.alert()) { RED } else { GRAY };
+            let color = if rest.iter().any(|s| s.alert()) { theme::alert() } else { theme::muted() };
             p.circle(c, 10.0, color, Stroke::new(2.0, Color32::WHITE));
             p.text(c, egui::Align2::CENTER_CENTER, format!("+{}", rest.len()), FontId::proportional(9.5), Color32::WHITE);
             let r = ui.interact(Rect::from_center_size(c, Vec2::splat(20.0)), egui::Id::unique("chip-more"), Sense::click());
@@ -944,12 +989,12 @@ impl MikuApp {
                 self.panel_id = rest.iter().find(|s| s.alert()).or(rest.first()).map(|s| s.id.clone());
             }
             let tip: Vec<String> = rest.iter().map(|s| format!("#{} {} — {}", s.slot, s.name, s.status.label())).collect();
-            r.on_hover_text(format!("{}\nClick: mở giao diện lớn", tip.join("\n")));
+            r.on_hover_text(format!("{}\n{}", tip.join("\n"), tr!("chip.more_tip")));
         }
         for (i, s) in list.iter().take(shown_n).enumerate() {
             let c = Pos2::new(fig.center().x + (i as f32 - (n - 1.0) / 2.0) * 26.0, fig.max.y - 13.0);
             let sel = self.chat_open && Some(&s.id) == self.chat_id.as_ref();
-            p.circle(c, 10.0, status_color(s), Stroke::new(2.0, if sel { MIKU } else { Color32::WHITE }));
+            p.circle(c, 10.0, status_color(s), Stroke::new(2.0, if sel { theme::accent() } else { Color32::WHITE }));
             p.text(c, egui::Align2::CENTER_CENTER, s.slot.to_string(), FontId::proportional(10.5), Color32::WHITE);
             let r = ui.interact(Rect::from_center_size(c, Vec2::splat(20.0)), egui::Id::unique(("chip", i)), Sense::click());
             if r.clicked() {
@@ -958,13 +1003,13 @@ impl MikuApp {
                 self.select(&id);
             }
             self.session_menu(&r, s);
-            r.on_hover_text(format!("#{} {} — {} · chuột phải: tuỳ chọn", s.slot, s.name, s.status.label()));
+            r.on_hover_text(tr!("chip.tip", slot = s.slot, name = s.name, status = s.status.label()));
         }
 
         let mut card = ui.new_child(egui::UiBuilder::new().max_rect(card_rect).layout(Layout::bottom_up(Align::Min)));
         Frame::new()
-            .fill(GLASS)
-            .stroke(Stroke::new(1.0, MIKU.gamma_multiply(0.3)))
+            .fill(theme::glass())
+            .stroke(Stroke::new(1.0, theme::accent().gamma_multiply(0.3)))
             .corner_radius(10)
             .inner_margin(Margin::symmetric(8, 6))
             .show(&mut card, |ui| {
@@ -993,11 +1038,11 @@ impl MikuApp {
             ctx.request_repaint_after(std::time::Duration::from_secs(5));
         }
         let accent = match line.mood {
-            crate::mood::Mood::Busy => BLUE,
-            crate::mood::Mood::Waiting => AMBER,
-            crate::mood::Mood::Happy => GREEN,
-            crate::mood::Mood::Sleepy => PURPLE,
-            crate::mood::Mood::Chill => MIKU,
+            crate::mood::Mood::Busy => theme::working(),
+            crate::mood::Mood::Waiting => theme::waiting(),
+            crate::mood::Mood::Happy => theme::done(),
+            crate::mood::Mood::Sleepy => theme::special(),
+            crate::mood::Mood::Chill => theme::accent(),
         };
 
         let top = fig.min.y + 2.0;
@@ -1008,7 +1053,7 @@ impl MikuApp {
         let row_h = ui.fonts_mut(|f| f.row_height(&font));
         let rows = (((bottom - top - pad.y * 2.0) / row_h).floor() as usize).clamp(1, 4);
         let layout = |text: String| {
-            let mut job = LayoutJob::simple(text, font.clone(), TEXT, max_w - pad.x * 2.0);
+            let mut job = LayoutJob::simple(text, font.clone(), theme::text(), max_w - pad.x * 2.0);
             job.wrap.max_rows = rows;
             ui.painter().layout_job(job)
         };
@@ -1025,16 +1070,16 @@ impl MikuApp {
         let rect = rect.translate(Vec2::new(0.0, lift));
         let tail_x = head.x.clamp(rect.min.x + 12.0, rect.max.x - 12.0);
         let stroke = Stroke::new(1.0, accent.gamma_multiply(0.7));
-        p.rect(rect, 10, GLASS, stroke, egui::StrokeKind::Inside);
+        p.rect(rect, 10, theme::glass(), stroke, egui::StrokeKind::Inside);
         p.add(egui::Shape::convex_polygon(
             vec![Pos2::new(tail_x - 6.0, rect.max.y - 1.0), Pos2::new(tail_x + 6.0, rect.max.y - 1.0), Pos2::new(tail_x, rect.max.y + 6.0)],
-            GLASS,
+            theme::glass(),
             Stroke::NONE,
         ));
         p.line_segment([Pos2::new(tail_x - 6.0, rect.max.y), Pos2::new(tail_x, rect.max.y + 6.0)], stroke);
         p.line_segment([Pos2::new(tail_x, rect.max.y + 6.0), Pos2::new(tail_x + 6.0, rect.max.y)], stroke);
         p.circle_filled(rect.left_top() + Vec2::new(6.0, 6.0), 2.5, accent);
-        p.galley(rect.min + pad, shown, TEXT);
+        p.galley(rect.min + pad, shown, theme::text());
 
         let r = ui.interact(rect, egui::Id::unique("mood-bubble"), Sense::click());
         if r.clicked() {
@@ -1050,25 +1095,25 @@ impl MikuApp {
         let plan = self.state.plan.lock().unwrap().clone();
         let now = chrono::Local::now();
         let now_s = now.timestamp();
-        let rows: [(&str, &str, Option<crate::plan::Limit>); 2] = [
-            ("5h", "Session hiện tại (5 giờ)", plan.as_ref().and_then(|p| p.five_hour)),
-            ("7d", "Cả tuần (7 ngày)", plan.as_ref().and_then(|p| p.seven_day)),
+        let rows: [(&str, String, Option<crate::plan::Limit>); 2] = [
+            ("5h", tr!("plan.five"), plan.as_ref().and_then(|p| p.five_hour)),
+            ("7d", tr!("plan.seven"), plan.as_ref().and_then(|p| p.seven_day)),
         ];
         let rect = Rect::from_min_size(Pos2::new(fig.min.x + 2.0, fig.max.y - 30.0 - 34.0), Vec2::new(82.0, 34.0));
         let p = ui.painter();
-        p.rect(rect, 7, GLASS, Stroke::new(1.0, MIKU.gamma_multiply(0.3)), egui::StrokeKind::Inside);
+        p.rect(rect, 7, theme::glass(), Stroke::new(1.0, theme::accent().gamma_multiply(0.3)), egui::StrokeKind::Inside);
         let mut tip = Vec::new();
         for (i, (short, long, lim)) in rows.iter().enumerate() {
             let y = rect.min.y + 9.0 + i as f32 * 15.0;
             let expired = lim.and_then(|l| l.resets_at).map(|r| r <= now_s).unwrap_or(false);
             let pct = lim.map(|l| if expired { 0.0 } else { l.pct }).unwrap_or(0.0) as f32;
             let color = match (lim.is_some(), pct) {
-                (false, _) => DIM,
-                (_, x) if x >= 90.0 => RED,
-                (_, x) if x >= 70.0 => AMBER,
-                _ => MIKU,
+                (false, _) => theme::dim(),
+                (_, x) if x >= 90.0 => theme::alert(),
+                (_, x) if x >= 70.0 => theme::waiting(),
+                _ => theme::accent(),
             };
-            p.text(Pos2::new(rect.min.x + 6.0, y), egui::Align2::LEFT_CENTER, *short, FontId::proportional(9.0), MUTED);
+            p.text(Pos2::new(rect.min.x + 6.0, y), egui::Align2::LEFT_CENTER, *short, FontId::proportional(9.0), theme::muted());
             let bar = Rect::from_min_size(Pos2::new(rect.min.x + 22.0, y - 2.0), Vec2::new(28.0, 4.0));
             p.rect_filled(bar, 2, Color32::from_white_alpha(28));
             if pct > 0.0 {
@@ -1081,17 +1126,17 @@ impl MikuApp {
                     let reset = l.resets_at.and_then(|r| chrono::Local.timestamp_opt(r, 0).single()).map(|r| {
                         let left = (r.timestamp() - now_s).max(0);
                         let when = if r.date_naive() == now.date_naive() { r.format("%H:%M").to_string() } else { r.format("%a %d/%m %H:%M").to_string() };
-                        format!(" · reset {when} (còn {}h{:02})", left / 3600, (left % 3600) / 60)
+                        tr!("plan.reset_at", when = when, h = left / 3600, m = format!("{:02}", (left % 3600) / 60))
                     });
-                    if expired { format!("{long}: đã reset") } else { format!("{long}: {:.0}%{}", l.pct, reset.unwrap_or_default()) }
+                    if expired { tr!("plan.was_reset", label = long) } else { format!("{long}: {:.0}%{}", l.pct, reset.unwrap_or_default()) }
                 }
-                None => format!("{long}: chưa có dữ liệu"),
+                None => tr!("plan.no_data", label = long),
             };
             tip.push(line);
         }
         match plan {
-            Some(pl) => tip.push(format!("Cập nhật {} trước · từ statusline Claude Code", fmt_dur(sessions::now_ms() - pl.updated_at))),
-            None => tip.push("Mở 1 session để Claude Code gửi số liệu usage về".into()),
+            Some(pl) => tip.push(tr!("plan.updated", ago = fmt_dur(sessions::now_ms() - pl.updated_at))),
+            None => tip.push(tr!("plan.hint")),
         }
         ui.interact(rect, egui::Id::unique("plan-usage"), Sense::hover()).on_hover_text(tip.join("\n"));
     }
@@ -1099,23 +1144,21 @@ impl MikuApp {
     fn draw_card(&mut self, ui: &mut egui::Ui, list: &[SessionInfo]) {
         ui.spacing_mut().item_spacing.y = 2.0;
         ui.horizontal(|ui| {
-            ui.label(RichText::new("MIKU").strong().size(9.5).color(MIKU));
+            ui.label(RichText::new(crate::i18n::avatar_name().to_uppercase()).strong().size(9.5).color(theme::accent()));
             if let Some(u) = self.state.usage.lock().unwrap().clone() {
                 let total = |t: &crate::usage::Tokens| t.input + t.output + t.cache_write;
-                let mut s = format!("hôm nay {}", fmt_num(total(&u.today)));
+                let mut s = tr!("card.today", n = fmt_num(total(&u.today)));
                 if let (Some(_), Some(end)) = (u.block_start, u.block_end) {
                     s += &format!(" · 5h {} ↺{}", fmt_num(total(&u.block)), hm(end));
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(RichText::new(s).size(9.5).color(MUTED)).on_hover_text(format!(
-                        "in {} · out {} · cache+ {} · cache↺ {}\n{} message · {} session · {}/phút",
+                    ui.label(RichText::new(s).size(9.5).color(theme::muted())).on_hover_text(format!(
+                        "in {} · out {} · cache+ {} · cache↺ {}\n{}",
                         fmt_num(u.today.input),
                         fmt_num(u.today.output),
                         fmt_num(u.today.cache_write),
                         fmt_num(u.today.cache_read),
-                        u.today_messages,
-                        u.today_sessions,
-                        fmt_num(u.burn_per_min)
+                        tr!("card.usage_tip", msgs = u.today_messages, sessions = u.today_sessions, rate = fmt_num(u.burn_per_min))
                     ));
                 });
             }
@@ -1123,9 +1166,9 @@ impl MikuApp {
         let say = self.state.say.lock().unwrap().clone();
         if let Some(say) = say.filter(|s| s.at.elapsed().as_secs() < 8) {
             let c = match say.kind {
-                "done" => RED,
-                "attention" => AMBER,
-                _ => MIKU,
+                "done" => theme::alert(),
+                "attention" => theme::waiting(),
+                _ => theme::accent(),
             };
             let r = Frame::new()
                 .fill(c.gamma_multiply(0.15))
@@ -1133,7 +1176,7 @@ impl MikuApp {
                 .inner_margin(Margin::symmetric(6, 3))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.add(egui::Label::new(RichText::new(&say.text).size(10.5).color(TEXT)).wrap());
+                    ui.add(egui::Label::new(RichText::new(&say.text).size(10.5).color(theme::text())).wrap());
                 })
                 .response
                 .interact(Sense::click());
@@ -1147,14 +1190,14 @@ impl MikuApp {
             ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
         }
         if list.is_empty() {
-            ui.label(RichText::new("Chưa có session nào. Click Miku hoặc ⌘⇧M để chat.").size(10.5).color(MUTED));
+            ui.label(RichText::new(tr!("card.empty")).size(10.5).color(theme::muted()));
         }
         let now = sessions::now_ms();
         egui::ScrollArea::vertical().id_salt("card-list").max_height(140.0).auto_shrink([false, true]).show(ui, |ui| {
         for s in list {
             let sel = self.chat_open && Some(&s.id) == self.chat_id.as_ref();
             let r = Frame::new()
-                .fill(if sel { MIKU.gamma_multiply(0.14) } else { Color32::TRANSPARENT })
+                .fill(if sel { theme::accent().gamma_multiply(0.14) } else { Color32::TRANSPARENT })
                 .corner_radius(5)
                 .inner_margin(Margin::symmetric(4, 2))
                 .show(ui, |ui| {
@@ -1163,7 +1206,7 @@ impl MikuApp {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         let (dot, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
                         ui.painter().circle_filled(dot.center(), 3.5, status_color(s));
-                        let mut st = s.status.label().to_string();
+                        let mut st = s.status.label();
                         if let (Status::Working, Some(t)) = (s.status, s.turn_started_at) {
                             st += &format!(" {}", fmt_dur(now - t));
                         }
@@ -1172,16 +1215,16 @@ impl MikuApp {
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.label(RichText::new(st).size(9.5).color(status_color(s)));
-                            ui.add(egui::Label::new(RichText::new(format!("#{} {}", s.slot, s.name)).size(10.5).strong().color(TEXT)).truncate());
+                            ui.add(egui::Label::new(RichText::new(format!("#{} {}", s.slot, s.name)).size(10.5).strong().color(theme::text())).truncate());
                         });
                     });
                     let mut job = LayoutJob::default();
                     if s.status == Status::Working {
                         if let Some(sk) = &s.skill {
-                            job.append(&format!("⚡{sk} "), 11.0, TextFormat { font_id: FontId::proportional(10.0), color: PURPLE, ..Default::default() });
+                            job.append(&format!("⚡{sk} "), 11.0, TextFormat { font_id: FontId::proportional(10.0), color: theme::special(), ..Default::default() });
                         }
                     }
-                    job.append(&shorten(&s.detail(), 120), if job.is_empty() { 11.0 } else { 0.0 }, TextFormat { font_id: FontId::proportional(10.0), color: MUTED, ..Default::default() });
+                    job.append(&shorten(&s.detail(), 120), if job.is_empty() { 11.0 } else { 0.0 }, TextFormat { font_id: FontId::proportional(10.0), color: theme::muted(), ..Default::default() });
                     ui.add(egui::Label::new(job).truncate());
                 })
                 .response
@@ -1198,9 +1241,9 @@ impl MikuApp {
         });
         {
             ui.add_space(3.0);
-            let b = egui::Button::new(RichText::new("＋ Session mới   ⌘⇧M → ⌘N").size(10.5).color(MIKU))
-                .fill(MIKU.gamma_multiply(0.12))
-                .stroke(Stroke::new(1.0, MIKU.gamma_multiply(0.35)))
+            let b = egui::Button::new(RichText::new(tr!("card.new")).size(10.5).color(theme::accent()))
+                .fill(theme::accent().gamma_multiply(0.12))
+                .stroke(Stroke::new(1.0, theme::accent().gamma_multiply(0.35)))
                 .min_size(Vec2::new(ui.available_width(), 20.0));
             if ui.add(b).clicked() {
                 let ctx = ui.ctx().clone();
@@ -1223,10 +1266,10 @@ impl MikuApp {
             for s in list {
                 let sel = !show_picker && cur.as_ref().map(|c| c.id == s.id).unwrap_or(false);
                 let key = if s.slot <= 9 { format!("  ⌘{}", s.slot) } else { String::new() };
-                let txt = RichText::new(format!("● {}{key}", shorten(&s.name, 16))).size(10.5).color(if sel { TEXT } else { MUTED });
+                let txt = RichText::new(format!("● {}{key}", shorten(&s.name, 16))).size(10.5).color(if sel { theme::text() } else { theme::muted() });
                 let b = egui::Button::new(txt)
-                    .fill(if sel { MIKU.gamma_multiply(0.18) } else { Color32::TRANSPARENT })
-                    .stroke(Stroke::new(1.0, if sel { MIKU } else { Color32::TRANSPARENT }));
+                    .fill(if sel { theme::accent().gamma_multiply(0.18) } else { Color32::TRANSPARENT })
+                    .stroke(Stroke::new(1.0, if sel { theme::accent() } else { Color32::TRANSPARENT }));
                 let r = ui.add(b);
                 let dot = r.rect.left_center() + Vec2::new(9.0, 0.0);
                 ui.painter().circle_filled(dot, 3.5, status_color(s));
@@ -1242,17 +1285,22 @@ impl MikuApp {
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let ctx = ui.ctx().clone();
-                if ui.button("✕").on_hover_text("Thu gọn (Esc)").clicked() {
+                if ui.button("✕").on_hover_text(tr!("chat.collapse")).clicked() {
                     self.set_chat(&ctx, false);
                 }
-                if ui.button("⤢").on_hover_text("Giao diện lớn (⌘O)").clicked() {
+                if ui.button("⤢").on_hover_text(tr!("chat.big")).clicked() {
                     self.panel_open = true;
                     self.panel_id = self.chat_id.clone();
                 }
-                if ui.selectable_label(self.screen_forced, "▣").on_hover_text("Màn hình terminal (⌘T)").clicked() {
+                if let Some(s) = &cur {
+                    if ui.button("⌨").on_hover_text(tr!("menu.vscode")).clicked() {
+                        self.menu_action = Some((s.id.clone(), SessAction::VsCode));
+                    }
+                }
+                if ui.selectable_label(self.screen_forced, "▣").on_hover_text(tr!("chat.screen")).clicked() {
                     self.screen_forced = !self.screen_forced;
                 }
-                if ui.add(egui::Button::new(RichText::new("＋ Mới ⌘N").color(MIKU).strong())).clicked() {
+                if ui.add(egui::Button::new(RichText::new(tr!("chat.new")).color(theme::accent()).strong())).clicked() {
                     if show_picker && !list.is_empty() {
                         self.picker_open = false;
                     } else {
@@ -1264,8 +1312,8 @@ impl MikuApp {
 
         let sub = if show_picker {
             match &self.pending {
-                Some(p) => format!("Chọn dự án để gửi: “{}”", shorten(p, 70)),
-                None => "Chọn dự án cho session mới — gõ để lọc · ↑↓←→ chọn · ⏎ mở · Tab đổi nhóm · Esc huỷ".into(),
+                Some(p) => tr!("chat.pick_send", text = shorten(p, 70)),
+                None => tr!("chat.pick_hint"),
             }
         } else if let Some(s) = &cur {
             let mut parts = vec![];
@@ -1286,7 +1334,7 @@ impl MikuApp {
         } else {
             String::new()
         };
-        ui.add(egui::Label::new(RichText::new(sub).size(9.5).color(MUTED)).truncate());
+        ui.add(egui::Label::new(RichText::new(sub).size(9.5).color(theme::muted())).truncate());
         ui.separator();
 
         let bottom_h = 74.0
@@ -1309,17 +1357,17 @@ impl MikuApp {
                 if let (Status::Working, Some(t)) = (s.status, s.turn_started_at) {
                     parts.push(fmt_dur(sessions::now_ms() - t));
                     if s.tool_count > 0 {
-                        parts.push(format!("{} tool", s.tool_count));
+                        parts.push(tr!("chat.tools", n = s.tool_count));
                     }
                     if let Some(k) = &s.skill {
                         parts.push(format!("⚡{k}"));
                     }
-                    parts.push("⌘. dừng".into());
+                    parts.push(tr!("chat.stop_hint"));
                     ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
                 }
                 let t = ui.ctx().input(|i| i.time);
                 let spin = ["✻", "✶", "✳", "✢", "·", "✢", "✳", "✶"][((t * 8.0) as usize) % 8];
-                let (icon, c) = if s.status == Status::NeedsInput { ("◆", AMBER) } else { (spin, MIKU) };
+                let (icon, c) = if s.status == Status::NeedsInput { ("◆", theme::waiting()) } else { (spin, theme::accent()) };
                 ui.add(egui::Label::new(RichText::new(format!("{icon} {}", parts.join(" · "))).font(FontId::monospace(10.5)).color(c)).truncate());
             }
         }
@@ -1333,7 +1381,7 @@ impl MikuApp {
                         ui.add(egui::Label::new(RichText::new(tail.join("\n")).font(FontId::monospace(9.0)).color(Color32::from_rgb(201, 212, 222))).extend());
                     });
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("Trả lời Claude:").size(10.0).color(MUTED));
+                        ui.label(RichText::new(tr!("chat.reply")).size(10.0).color(theme::muted()));
                         for (label, data) in KEYS {
                             let hint = match label {
                                 "Esc" => "⌘.".to_string(),
@@ -1353,7 +1401,7 @@ impl MikuApp {
 
         if let Some((e, at)) = &self.error {
             if at.elapsed().as_secs() < 5 {
-                ui.label(RichText::new(e).size(10.0).color(RED));
+                ui.label(RichText::new(e).size(10.0).color(theme::alert()));
             }
         }
         self.draw_input(ui, &cur, show_picker);
@@ -1407,11 +1455,11 @@ impl MikuApp {
         }
         ui.horizontal(|ui| {
             let hint = if menu_mode {
-                "↑↓ chọn trong menu Claude · ⏎ xác nhận · hoặc gõ để nhắn"
+                tr!("input.menu")
             } else if cur.is_some() {
-                "Nhắn cho Claude…  ⏎ gửi · ⇧⏎ xuống dòng · ⌘/ phím tắt"
+                tr!("input.chat")
             } else {
-                "Nhắn để mở session mới…"
+                tr!("input.new")
             };
             let te = egui::TextEdit::multiline(&mut self.input)
                 .id(id)
@@ -1427,7 +1475,7 @@ impl MikuApp {
                 r.request_focus();
                 self.focus_input = false;
             }
-            let send = egui::Button::new(RichText::new("➤").color(Color32::from_rgb(6, 32, 30))).fill(MIKU).min_size(Vec2::new(32.0, 28.0));
+            let send = egui::Button::new(RichText::new("➤").color(theme::on_accent())).fill(theme::accent()).min_size(Vec2::new(32.0, 28.0));
             if ui.add(send).clicked() {
                 self.send();
             }
@@ -1473,18 +1521,18 @@ impl MikuApp {
         ui.horizontal(|ui| {
             if self.picker_stage == 1 {
                 let (label, _, color) = self.group_label(&self.picker_group);
-                if ui.button(RichText::new("‹").strong()).on_hover_text("Quay lại (← / Esc)").clicked() {
+                if ui.button(RichText::new("‹").strong()).on_hover_text(tr!("picker.back")).clicked() {
                     self.picker_back();
                 }
                 ui.label(RichText::new(label).strong().color(color));
-                ui.label(RichText::new("↑↓ chọn repo · ⏎ mở Claude · ← quay lại").size(10.0).color(DIM));
+                ui.label(RichText::new(tr!("picker.repo_hint")).size(10.0).color(theme::dim()));
             } else {
-                ui.label(RichText::new("Chọn dự án").strong().color(MIKU));
-                ui.label(RichText::new("↑↓ chọn · ⏎ vào · gõ để tìm mọi repo").size(10.0).color(DIM));
+                ui.label(RichText::new(tr!("picker.title")).strong().color(theme::accent()));
+                ui.label(RichText::new(tr!("picker.group_hint")).size(10.0).color(theme::dim()));
             }
         });
         let fid = egui::Id::unique("pk-filter");
-        let hint = if self.picker_stage == 1 { "Gõ để lọc repo…" } else { "Gõ tên repo để tìm trong mọi dự án…" };
+        let hint = if self.picker_stage == 1 { tr!("picker.filter_repo") } else { tr!("picker.filter_all") };
         let r = ui.add(egui::TextEdit::singleline(&mut self.picker_filter).id(fid).hint_text(hint).desired_width(f32::INFINITY));
         if r.changed() {
             self.picker_sel = 0;
@@ -1498,14 +1546,14 @@ impl MikuApp {
         let mut clicked = None;
         egui::ScrollArea::vertical().id_salt("pk-list").auto_shrink([false, false]).show(ui, |ui| {
             if rows.is_empty() {
-                ui.label(RichText::new("Không có gì khớp.").color(MUTED));
+                ui.label(RichText::new(tr!("picker.nothing")).color(theme::muted()));
             }
             let w = ui.available_width();
             for (j, (label, sub, color, _)) in rows.iter().enumerate() {
                 let sel = j == self.picker_sel;
-                let mut job = inline_job(label, 12.0, if sel { TEXT } else { *color });
+                let mut job = inline_job(label, 12.0, if sel { theme::text() } else { *color });
                 if !sub.is_empty() {
-                    job.append(&format!("   {sub}"), 0.0, TextFormat { font_id: FontId::proportional(9.5), color: DIM, ..Default::default() });
+                    job.append(&format!("   {sub}"), 0.0, TextFormat { font_id: FontId::proportional(9.5), color: theme::dim(), ..Default::default() });
                 }
                 job.wrap.max_width = w - 40.0;
                 job.wrap.max_rows = 1;
@@ -1552,15 +1600,23 @@ impl MikuApp {
                 ui.spacing_mut().item_spacing.y = 5.0;
                 if msgs.is_empty() {
                     ui.add_space(30.0);
-                    ui.vertical_centered(|ui| ui.label(RichText::new("Chưa có gì ở session này. Nhắn gì đó cho Claude nha~  (⌘/ phím tắt)").color(MUTED)));
+                    ui.vertical_centered(|ui| ui.label(RichText::new(tr!("log.empty")).color(theme::muted())));
                 }
                 for m in &msgs {
-                    self.draw_item(ui, m);
+                    self.draw_item(ui, m, &s.cwd);
                 }
             });
     }
 
-    fn draw_item(&mut self, ui: &mut egui::Ui, m: &ChatMsg) {
+    fn draw_item(&mut self, ui: &mut egui::Ui, m: &ChatMsg, cwd: &str) {
+        let mut clicked = None;
+        self.draw_item_inner(ui, m, cwd, &mut clicked);
+        if let Some(t) = clicked {
+            self.open_link = Some(t);
+        }
+    }
+
+    fn draw_item_inner(&mut self, ui: &mut egui::Ui, m: &ChatMsg, cwd: &str, clicked: &mut Option<crate::links::Target>) {
         let gutter = |ui: &mut egui::Ui, g: &str, c: Color32| {
             ui.add_sized(Vec2::new(12.0, 14.0), egui::Label::new(RichText::new(g).font(FontId::monospace(11.0)).color(c)));
         };
@@ -1568,14 +1624,14 @@ impl MikuApp {
             ("tool", Some(t)) => {
                 let open = self.open_tools.contains(&t.id);
                 let c = match t.status {
-                    "running" => BLUE,
-                    "error" => RED,
-                    _ => GREEN,
+                    "running" => theme::working(),
+                    "error" => theme::alert(),
+                    _ => theme::done(),
                 };
                 let (label, lc) = match t.kind {
-                    "skill" => ("⚡ Skill".to_string(), PURPLE),
+                    "skill" => ("⚡ Skill".to_string(), theme::special()),
                     "agent" => ("Agent".to_string(), Color32::from_rgb(255, 154, 213)),
-                    "todo" => ("Todo".to_string(), AMBER),
+                    "todo" => ("Todo".to_string(), theme::waiting()),
                     _ => (t.name.clone(), Color32::WHITE),
                 };
                 ui.horizontal_top(|ui| {
@@ -1584,17 +1640,25 @@ impl MikuApp {
                         let mut job = LayoutJob::default();
                         job.append(&label, 0.0, TextFormat { font_id: FontId::monospace(10.5), color: lc, ..Default::default() });
                         if !t.summary.is_empty() {
-                            job.append(&format!("({})", t.summary), 0.0, TextFormat { font_id: FontId::monospace(10.5), color: MUTED, ..Default::default() });
+                            job.append(&format!("({})", t.summary), 0.0, TextFormat { font_id: FontId::monospace(10.5), color: theme::muted(), ..Default::default() });
                         }
                         let lab = if open { egui::Label::new(job).wrap() } else { egui::Label::new(job).truncate() };
-                        if ui.add(lab.sense(Sense::click())).clicked() {
-                            if !self.open_tools.remove(&t.id) {
-                                self.open_tools.insert(t.id.clone());
+                        let mut toggle = false;
+                        ui.horizontal(|ui| {
+                            if let Some(target) = t.path.as_deref().and_then(|p| crate::links::find(p, cwd).into_iter().next()).map(|(_, t)| t) {
+                                let b = ui.small_button("↗").on_hover_text(format!("{}\n{}", target.label(), tr!("link.tip")));
+                                if b.clicked() {
+                                    *clicked = Some(target);
+                                }
                             }
+                            toggle = ui.add(lab.sense(Sense::click())).clicked();
+                        });
+                        if toggle && !self.open_tools.remove(&t.id) {
+                            self.open_tools.insert(t.id.clone());
                         }
                         if t.kind == "todo" {
                             if let Some(d) = &t.detail {
-                                ui.add(egui::Label::new(RichText::new(d).font(FontId::monospace(10.5)).color(TEXT)).wrap());
+                                ui.add(egui::Label::new(RichText::new(d).font(FontId::monospace(10.5)).color(theme::text())).wrap());
                             }
                             return;
                         }
@@ -1603,17 +1667,17 @@ impl MikuApp {
                                 code_block(ui, d, Color32::from_rgb(212, 221, 230));
                             }
                         }
-                        let rc = if t.status == "error" { Color32::from_rgb(255, 128, 149) } else { DIM };
+                        let rc = if t.status == "error" { Color32::from_rgb(255, 128, 149) } else { theme::dim() };
                         match &t.result {
                             Some(r) => {
                                 let shown: String = if open { r.clone() } else { r.lines().take(2).collect::<Vec<_>>().join("\n") };
                                 ui.add(egui::Label::new(RichText::new(format!("└ {shown}")).font(FontId::monospace(10.0)).color(rc)).wrap());
                                 if !open && t.result_lines > 2 {
-                                    ui.label(RichText::new(format!("  … +{} dòng (click)", t.result_lines - 2)).font(FontId::monospace(9.5)).color(DIM));
+                                    ui.label(RichText::new(tr!("log.more_lines", n = t.result_lines - 2)).font(FontId::monospace(9.5)).color(theme::dim()));
                                 }
                             }
                             None if t.status == "running" => {
-                                ui.label(RichText::new("└ đang chạy…").font(FontId::monospace(10.0)).color(DIM));
+                                ui.label(RichText::new(tr!("log.running")).font(FontId::monospace(10.0)).color(theme::dim()));
                             }
                             None => {}
                         }
@@ -1622,60 +1686,60 @@ impl MikuApp {
             }
             ("user", _) => {
                 ui.horizontal_top(|ui| {
-                    gutter(ui, "›", MUTED);
+                    gutter(ui, "›", theme::muted());
                     Frame::new().fill(Color32::from_white_alpha(14)).corner_radius(5).inner_margin(Margin::symmetric(7, 4)).show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.add(egui::Label::new(RichText::new(&m.text).size(12.0).color(Color32::WHITE)).wrap());
+                        linked_text(ui, &m.text, 12.0, Color32::WHITE, cwd, clicked);
                     });
                 });
             }
             ("assistant", _) => {
                 ui.horizontal_top(|ui| {
-                    gutter(ui, "●", MIKU);
+                    gutter(ui, "●", theme::accent());
                     ui.vertical(|ui| {
                         ui.set_width(ui.available_width());
-                        markdown(ui, &m.text);
+                        markdown(ui, &m.text, cwd, clicked);
                     });
                 });
             }
             _ => {
                 ui.horizontal_top(|ui| {
-                    gutter(ui, "!", AMBER);
-                    ui.add(egui::Label::new(RichText::new(&m.text).size(11.0).color(AMBER)).wrap());
+                    gutter(ui, "!", theme::waiting());
+                    ui.add(egui::Label::new(RichText::new(&m.text).size(11.0).color(theme::waiting())).wrap());
                 });
             }
         }
     }
 
     fn draw_help(&mut self, ctx: &egui::Context) {
-        egui::Window::new("Phím tắt")
+        egui::Window::new(tr!("help.title")).id(egui::Id::unique("help-window"))
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
                 let rows = [
-                    ("⌘⇧M", "bật/tắt chat (ở bất kỳ app nào)"),
-                    ("⌘N", "session mới (chọn dự án)"),
-                    ("⌘1 – ⌘4", "chuyển session"),
-                    ("⌘[  ⌘]", "session trước / sau"),
-                    ("⌘.", "gửi Esc (dừng Claude / huỷ hộp thoại)"),
-                    ("⌥1 ⌥2 ⌥3 ⌥↑ ⌥↓ ⌥⏎", "gửi phím vào terminal"),
-                    ("⌘T", "xem màn hình terminal"),
-                    ("⌘E", "mở/đóng chi tiết tool cuối"),
-                    ("⌘O", "giao diện lớn ở session này"),
-                    ("⌘⇧O", "mở session ở thư mục khác"),
-                    ("⌘⇧W ×2", "đóng session hiện tại"),
-                    ("↑ ↓", "(ô trống) lịch sử prompt"),
-                    ("Esc", "đóng picker / thu gọn chat"),
+                    ("⌘⇧M", "help.toggle"),
+                    ("⌘N", "help.new"),
+                    ("⌘1 – ⌘9", "help.switch"),
+                    ("⌘[  ⌘]", "help.prevnext"),
+                    ("⌘.", "help.esc"),
+                    ("⌥1 ⌥2 ⌥3 ⌥↑ ⌥↓ ⌥⏎", "help.keys"),
+                    ("⌘T", "help.screen"),
+                    ("⌘E", "help.tool"),
+                    ("⌘O", "help.panel"),
+                    ("⌘⇧O", "help.other"),
+                    ("⌘⇧W ×2", "help.close"),
+                    ("↑ ↓", "help.history"),
+                    ("Esc", "help.esc2"),
                 ];
                 egui::Grid::new("help").num_columns(2).spacing([12.0, 3.0]).show(ui, |ui| {
                     for (k, v) in rows {
-                        ui.label(RichText::new(k).monospace().color(MIKU));
-                        ui.label(v);
+                        ui.label(RichText::new(k).monospace().color(theme::accent()));
+                        ui.label(tr!(v));
                         ui.end_row();
                     }
                 });
-                ui.label(RichText::new("Nhấn phím bất kỳ để đóng").size(10.0).color(MUTED));
+                ui.label(RichText::new(tr!("help.dismiss")).size(10.0).color(theme::muted()));
             });
     }
 
@@ -1687,7 +1751,7 @@ impl MikuApp {
         if self.panel_id.as_ref().map(|id| !list.iter().any(|s| &s.id == id)).unwrap_or(true) {
             self.panel_id = list.first().map(|s| s.id.clone());
         }
-        let builder = egui::ViewportBuilder::default().with_title("Miku Agent").with_inner_size([1120.0, 740.0]).with_min_inner_size([700.0, 420.0]);
+        let builder = egui::ViewportBuilder::default().with_title("Ani Agent").with_inner_size([1120.0, 740.0]).with_min_inner_size([700.0, 420.0]);
         let mut close = false;
         let mut new_session = false;
         ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("panel"), builder, |ui, _| {
@@ -1710,12 +1774,12 @@ impl MikuApp {
             egui::Panel::bottom("ticker").exact_size(26.0).show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
                     if list.is_empty() {
-                        ui.label(RichText::new("✨ Miku đang rảnh — ⌘T tạo session · ⌘⇧M chat cạnh Miku").size(11.0).color(MUTED));
+                        ui.label(RichText::new(tr!("panel.idle")).size(11.0).color(theme::muted()));
                     }
                     for s in list {
                         ui.label(RichText::new("●").color(status_color(s)));
                         ui.label(RichText::new(format!("#{} {}", s.slot, s.name)).strong().size(11.0));
-                        ui.add(egui::Label::new(RichText::new(format!("{} · {}", s.status.label(), shorten(&s.detail(), 60))).size(11.0).color(MUTED)).truncate());
+                        ui.add(egui::Label::new(RichText::new(format!("{} · {}", s.status.label(), shorten(&s.detail(), 60))).size(11.0).color(theme::muted())).truncate());
                         ui.separator();
                     }
                 });
@@ -1723,13 +1787,13 @@ impl MikuApp {
             egui::Panel::left("side").exact_size(270.0).show(ui, |ui| {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Sessions").strong().color(MIKU));
-                    ui.label(RichText::new(list.len().to_string()).color(MUTED));
+                    ui.label(RichText::new("Sessions").strong().color(theme::accent()));
+                    ui.label(RichText::new(list.len().to_string()).color(theme::muted()));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button("＋ Mới ⌘T").clicked() {
+                        if ui.button(tr!("panel.new")).clicked() {
                             new_session = true;
                         }
-                        if ui.selectable_label(self.panel_settings, "⚙").on_hover_text("Cài đặt").clicked() {
+                        if ui.selectable_label(self.panel_settings, "⚙").on_hover_text(tr!("panel.settings")).clicked() {
                             self.panel_settings = !self.panel_settings;
                         }
                     });
@@ -1740,8 +1804,8 @@ impl MikuApp {
                 for s in list {
                     let sel = self.panel_id.as_ref() == Some(&s.id);
                     let r = Frame::new()
-                        .fill(if sel { MIKU.gamma_multiply(0.14) } else { Color32::from_white_alpha(6) })
-                        .stroke(Stroke::new(1.0, if sel { MIKU } else { Color32::from_white_alpha(16) }))
+                        .fill(if sel { theme::accent().gamma_multiply(0.14) } else { Color32::from_white_alpha(6) })
+                        .stroke(Stroke::new(1.0, if sel { theme::accent() } else { Color32::from_white_alpha(16) }))
                         .corner_radius(8)
                         .inner_margin(Margin::same(8))
                         .show(ui, |ui| {
@@ -1753,9 +1817,9 @@ impl MikuApp {
                                     ui.label(RichText::new(s.status.label()).size(10.5).color(status_color(s)));
                                 });
                             });
-                            ui.add(egui::Label::new(RichText::new(shorten(&s.detail(), 160)).size(11.0).color(MUTED)).wrap());
+                            ui.add(egui::Label::new(RichText::new(shorten(&s.detail(), 160)).size(11.0).color(theme::muted())).wrap());
                             if let Some(c) = s.context_tokens {
-                                ui.label(RichText::new(format!("ctx {}", fmt_num(c))).size(10.0).color(DIM));
+                                ui.label(RichText::new(format!("ctx {}", fmt_num(c))).size(10.0).color(theme::dim()));
                             }
                         })
                         .response
@@ -1773,13 +1837,13 @@ impl MikuApp {
                     if let Some(u) = self.state.usage.lock().unwrap().clone() {
                         let total = |t: &crate::usage::Tokens| t.input + t.output + t.cache_write;
                         for m in u.by_model.iter().take(3).rev() {
-                            ui.label(RichText::new(format!("{}  {}", m.model.trim_start_matches("claude-"), fmt_num(total(&m.tokens)))).size(10.5).color(MUTED));
+                            ui.label(RichText::new(format!("{}  {}", m.model.trim_start_matches("claude-"), fmt_num(total(&m.tokens)))).size(10.5).color(theme::muted()));
                         }
                         if let (Some(_), Some(end)) = (u.block_start, u.block_end) {
-                            ui.label(RichText::new(format!("5h: {} · {}/phút · reset {}", fmt_num(total(&u.block)), fmt_num(u.burn_per_min), hm(end))).size(10.5));
+                            ui.label(RichText::new(tr!("panel.five", n = fmt_num(total(&u.block)), rate = fmt_num(u.burn_per_min), at = hm(end))).size(10.5));
                         }
-                        ui.label(RichText::new(format!("in {} · out {} · cache+ {} · cache↺ {}", fmt_num(u.today.input), fmt_num(u.today.output), fmt_num(u.today.cache_write), fmt_num(u.today.cache_read))).size(10.0).color(MUTED));
-                        ui.label(RichText::new(format!("Hôm nay {} token · {} msg", fmt_num(total(&u.today)), u.today_messages)).strong().color(MIKU));
+                        ui.label(RichText::new(format!("in {} · out {} · cache+ {} · cache↺ {}", fmt_num(u.today.input), fmt_num(u.today.output), fmt_num(u.today.cache_write), fmt_num(u.today.cache_read))).size(10.0).color(theme::muted()));
+                        ui.label(RichText::new(tr!("panel.today", n = fmt_num(total(&u.today)), m = u.today_messages)).strong().color(theme::accent()));
                         ui.separator();
                     }
                 });
@@ -1787,21 +1851,31 @@ impl MikuApp {
             egui::CentralPanel::default().show(ui, |ui| {
                 if self.panel_settings {
                     self.settings.show(ui, &self.state, list);
+                    let cmds = self.settings.take_cmds();
+                    if !cmds.is_empty() {
+                        self.cmds.lock().unwrap().extend(cmds);
+                        ui.ctx().request_repaint();
+                    }
                     return;
                 }
                 let Some(s) = self.panel_id.as_ref().and_then(|id| list.iter().find(|s| &s.id == id)).cloned() else {
-                    ui.centered_and_justified(|ui| ui.label(RichText::new("Chưa có session — ⌘T để tạo").color(MUTED)));
+                    ui.centered_and_justified(|ui| ui.label(RichText::new(tr!("panel.empty")).color(theme::muted())));
                     return;
                 };
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(format!("#{} {}", s.slot, s.name)).strong().size(14.0));
                     ui.label(RichText::new(s.status.label()).color(status_color(&s)));
-                    ui.add(egui::Label::new(RichText::new(home(&s.cwd)).size(11.0).color(MUTED)).truncate());
+                    ui.add(egui::Label::new(RichText::new(home(&s.cwd)).size(11.0).color(theme::muted())).truncate());
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button("✕ Đóng session").clicked() {
+                        if ui.button(tr!("menu.close")).clicked() {
                             sessions::close(&self.state, &s.id);
                         }
-                        if ui.add_enabled(s.status == Status::Working, egui::Button::new("⏹ Dừng")).clicked() {
+                        if ui.button(tr!("menu.vscode")).clicked() {
+                            if let Err(e) = crate::links::open_folder(std::path::Path::new(&s.cwd)) {
+                                self.err(tr!("err.vscode", e = e));
+                            }
+                        }
+                        if ui.add_enabled(s.status == Status::Working, egui::Button::new(tr!("panel.stop"))).clicked() {
                             let _ = sessions::write(&self.state, &s.id, b"\x1b");
                         }
                     });
@@ -1841,6 +1915,10 @@ impl eframe::App for MikuApp {
         if ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
         }
+        if theme::generation() != self.theme_gen {
+            self.theme_gen = theme::generation();
+            ctx.set_visuals(theme::visuals());
+        }
         self.handle_cmds(&ctx);
         self.handle_position(&ctx);
         self.shortcuts(&ctx);
@@ -1852,8 +1930,8 @@ impl eframe::App for MikuApp {
             let chat_rect = Rect::from_min_max(full.min + Vec2::new(2.0, 2.0), Pos2::new(full.max.x - 4.0, full.max.y - 252.0));
             let mut cu = ui.new_child(egui::UiBuilder::new().max_rect(chat_rect));
             Frame::new()
-                .fill(GLASS)
-                .stroke(Stroke::new(1.0, MIKU.gamma_multiply(0.3)))
+                .fill(theme::glass())
+                .stroke(Stroke::new(1.0, theme::accent().gamma_multiply(0.3)))
                 .corner_radius(CornerRadius::same(12))
                 .inner_margin(Margin::same(8))
                 .show(&mut cu, |ui| {
@@ -1868,5 +1946,10 @@ impl eframe::App for MikuApp {
         self.draw_bottom(ui, &list);
         self.draw_panel(&ctx, &list);
         self.apply_menu_action(&ctx);
+        if let Some(t) = self.open_link.take() {
+            if let Err(e) = crate::links::open(&t) {
+                self.err(tr!("err.vscode", e = e));
+            }
+        }
     }
 }
