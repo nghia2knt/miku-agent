@@ -32,6 +32,15 @@ pub fn write_settings(path: &Path) -> std::io::Result<()> {
         }
         hooks.insert(ev.to_string(), json!(list));
     }
+    {
+        let perm = "[ -n \"$MIKU_AGENT_PORT\" ] && curl -s -m 3550 -X POST \
+             -H \"X-Miku-Token: $MIKU_AGENT_TOKEN\" -H 'Content-Type: application/json' \
+             --data-binary @- \"http://127.0.0.1:$MIKU_AGENT_PORT/hook?sid=$MIKU_AGENT_SID&ev=Perm\" 2>/dev/null; exit 0";
+        hooks.insert(
+            "PermissionRequest".into(),
+            json!([{ "matcher": "*", "hooks": [{ "type": "command", "command": perm, "timeout": 3600 }] }]),
+        );
+    }
     let dir = path.parent().ok_or_else(|| std::io::Error::other("no parent"))?;
     std::fs::create_dir_all(dir)?;
     let script = crate::plan::write_script(dir)?;
@@ -59,12 +68,20 @@ pub fn start_server(state: Arc<AppState>) -> Result<(), String> {
             let mut body = String::new();
             let _ = req.as_reader().take(4 * 1024 * 1024).read_to_string(&mut body);
             let payload: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
-            if ev.as_deref() == Some("Ask") {
-                match sid {
-                    Some(sid) => crate::ask::push(&state, &sid, payload.get("tool_input").cloned().unwrap_or(Value::Null), req),
-                    None => {
-                        let _ = req.respond(tiny_http::Response::empty(204));
-                    }
+            if matches!(ev.as_deref(), Some("Ask" | "Perm")) {
+                let Some(sid) = sid else {
+                    let _ = req.respond(tiny_http::Response::empty(204));
+                    continue;
+                };
+                let tool = payload.get("tool_name").and_then(Value::as_str).unwrap_or_default().to_string();
+                if ev.as_deref() == Some("Ask") {
+                    crate::ask::push(&state, &sid, payload.get("tool_input").cloned().unwrap_or(Value::Null), req);
+                } else {
+                    crate::ask::push_perm(&state, &sid, &payload, req);
+                }
+                if crate::ask::pending(&state, &sid).is_some() {
+                    let msg = if ev.as_deref() == Some("Ask") { tr!("hook.asks_you") } else { tr!("hook.needs_permission", tool = tool) };
+                    handle(&state, &sid, "Notification", &json!({ "message": msg }));
                 }
                 continue;
             }
@@ -111,8 +128,10 @@ fn handle(state: &Arc<AppState>, sid: &str, ev: &str, p: &Value) {
     let claude_sid = str_field(p, "session_id");
     let tool_name = p.get("tool_name").and_then(Value::as_str).unwrap_or("").to_string();
     let tool_input = p.get("tool_input").cloned().unwrap_or(Value::Null);
-    if matches!(ev, "UserPromptSubmit" | "Stop") || (ev == "PostToolUse" && tool_name == "AskUserQuestion") {
+    if matches!(ev, "UserPromptSubmit" | "Stop") {
         crate::ask::drop_for(state, sid);
+    } else if ev == "PostToolUse" {
+        crate::ask::drop_tool(state, sid, &tool_name);
     }
     let updated = state.update(sid, |s| {
         if transcript.is_some() {

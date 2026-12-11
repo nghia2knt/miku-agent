@@ -92,6 +92,9 @@ pub struct MikuApp {
     theme_gen: u64,
     ask_drafts: std::collections::HashMap<u64, crate::ask::Draft>,
     ask_seen: u64,
+    ask_since: std::collections::HashMap<u64, Instant>,
+    ask_feedback: std::collections::HashMap<u64, String>,
+    ask_watch: Instant,
 }
 
 fn status_color(s: &SessionInfo) -> Color32 {
@@ -358,6 +361,9 @@ impl MikuApp {
             theme_gen: theme::generation(),
             ask_drafts: Default::default(),
             ask_seen: 0,
+            ask_since: Default::default(),
+            ask_feedback: Default::default(),
+            ask_watch: Instant::now(),
             hist: None,
             panel_open: false,
             panel_id: None,
@@ -1451,6 +1457,7 @@ impl MikuApp {
         !show_picker
             && cur
                 .as_ref()
+                .filter(|s| crate::ask::pending(&self.state, &s.id).is_none())
                 .map(|s| self.screen_forced || s.screen_prompt || matches!(s.status, Status::NeedsInput | Status::Starting))
                 .unwrap_or(false)
     }
@@ -1752,6 +1759,13 @@ impl MikuApp {
     }
 
     fn check_ask(&mut self, ctx: &egui::Context) {
+        if self.ask_watch.elapsed() > std::time::Duration::from_millis(250) {
+            self.ask_watch = Instant::now();
+            crate::ask::watch_terminal(&self.state);
+        }
+        if !self.state.asks.lock().unwrap().is_empty() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(300));
+        }
         let Some((id, sid)) = crate::ask::latest(&self.state) else { return };
         if id <= self.ask_seen {
             return;
@@ -1766,7 +1780,155 @@ impl MikuApp {
     }
 
     fn draw_ask(&mut self, ui: &mut egui::Ui, sid: &str) -> bool {
-        let Some((id, qs)) = crate::ask::pending(&self.state, sid) else { return false };
+        let Some((id, kind)) = crate::ask::pending(&self.state, sid) else { return false };
+        self.ask_since.retain(|k, _| *k >= id);
+        self.ask_feedback.retain(|k, _| *k >= id);
+        let keys_ready = self.ask_since.entry(id).or_insert_with(Instant::now).elapsed() > std::time::Duration::from_millis(600);
+        if !keys_ready {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(650));
+        }
+        match kind {
+            crate::ask::Kind::Questions(qs) => self.draw_questions(ui, id, qs, keys_ready),
+            crate::ask::Kind::Permission(p) => self.draw_perm(ui, id, p, keys_ready),
+        }
+        true
+    }
+
+    fn draw_perm(&mut self, ui: &mut egui::Ui, id: u64, p: crate::ask::Perm, keys_ready: bool) {
+        use crate::ask::Decision;
+        let fb_id = egui::Id::unique(("perm-feedback", id));
+        let focused = ui.memory(|m| m.focused());
+        let in_fb = focused == Some(fb_id);
+        if let (Some(f), false) = (focused, in_fb) {
+            ui.memory_mut(|m| m.surrender_focus(f));
+        }
+        let mut decision: Option<Decision> = None;
+        let mut skip = false;
+        let mut focus_fb = false;
+        let second = if p.plan { Some(Decision::AcceptEdits) } else if p.rules.is_empty() { None } else { Some(Decision::Always) };
+        if keys_ready {
+            let (k1, k2, k3, cmd_enter) = ui.input_mut(|i| {
+                (
+                    !in_fb && i.consume_key(Modifiers::NONE, Key::Num1),
+                    !in_fb && i.consume_key(Modifiers::NONE, Key::Num2),
+                    !in_fb && i.consume_key(Modifiers::NONE, Key::Num3),
+                    i.consume_key(Modifiers::COMMAND, Key::Enter),
+                )
+            });
+            if k1 || (cmd_enter && !in_fb) {
+                decision = Some(Decision::Allow);
+            } else if k2 && second.is_some() {
+                decision = second.clone();
+            } else if k3 {
+                focus_fb = true;
+            } else if cmd_enter && in_fb {
+                decision = Some(Decision::Deny(self.ask_feedback.get(&id).cloned().unwrap_or_default()));
+            }
+        }
+        let title = self.state.config.lock().unwrap().project.user_title.clone();
+        let heading = if p.plan { tr!("perm.plan_title") } else { tr!("perm.title", tool = p.tool) };
+        let mut clicked = None;
+        let fb = self.ask_feedback.entry(id).or_default();
+        Frame::new()
+            .fill(theme::waiting().gamma_multiply(0.07))
+            .stroke(Stroke::new(1.0, theme::waiting().gamma_multiply(0.6)))
+            .corner_radius(8)
+            .inner_margin(Margin::same(10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new(format!("🔐 {}", crate::mood::address(&heading, &title))).strong().size(13.0).color(theme::waiting()));
+                ui.add_space(4.0);
+                let avail = ui.available_height().max(240.0) - 110.0;
+                if !p.subject.is_empty() {
+                    Frame::new().fill(Color32::from_black_alpha(90)).corner_radius(5).inner_margin(Margin::same(6)).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        egui::ScrollArea::vertical()
+                            .id_salt(("perm-subject", id))
+                            .max_height((avail * 0.45).clamp(48.0, 160.0))
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                ui.add(egui::Label::new(RichText::new(&p.subject).font(FontId::monospace(11.5)).color(theme::text())).wrap());
+                            });
+                    });
+                }
+                if !p.detail.is_empty() {
+                    ui.add_space(3.0);
+                    let max_h = if p.plan { (avail * 0.8).max(120.0) } else { (avail * 0.35).clamp(40.0, 180.0) };
+                    egui::ScrollArea::vertical().id_salt(("perm-detail", id)).max_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
+                        if p.plan {
+                            markdown(ui, &p.detail, "", &mut clicked);
+                        } else if matches!(p.tool.as_str(), "Edit" | "MultiEdit") {
+                            let mut job = LayoutJob::default();
+                            for line in p.detail.lines() {
+                                let c = if line.starts_with("+ ") {
+                                    theme::done()
+                                } else if line.starts_with("- ") {
+                                    theme::alert()
+                                } else {
+                                    theme::muted()
+                                };
+                                job.append(&format!("{line}\n"), 0.0, egui::TextFormat::simple(FontId::monospace(10.5), c));
+                            }
+                            ui.add(egui::Label::new(job).wrap());
+                        } else {
+                            let mono = p.tool != "Bash" && p.tool != "WebFetch";
+                            let font = if mono { FontId::monospace(10.5) } else { FontId::proportional(11.5) };
+                            ui.add(egui::Label::new(RichText::new(&p.detail).font(font).color(theme::muted())).wrap());
+                        }
+                    });
+                }
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    let primary = if p.plan { tr!("perm.plan_approve") } else { tr!("perm.allow") };
+                    let b = egui::Button::new(RichText::new(format!("1  {primary}")).color(theme::on_accent()).strong()).fill(theme::accent());
+                    if ui.add(b).clicked() {
+                        decision = Some(Decision::Allow);
+                    }
+                    if let Some(d) = &second {
+                        let label = if p.plan { tr!("perm.plan_auto") } else { tr!("perm.always") };
+                        let mut r = ui.button(format!("2  {label}"));
+                        if !p.rules.is_empty() {
+                            r = r.on_hover_text(tr!("perm.always_tip", rules = p.rules.join(", ")));
+                        }
+                        if r.clicked() {
+                            decision = Some(d.clone());
+                        }
+                    }
+                    let deny = if p.plan { tr!("perm.plan_keep") } else { tr!("perm.deny") };
+                    if ui.add(egui::Button::new(RichText::new(format!("3  {deny}")).color(theme::alert()))).clicked() {
+                        decision = Some(Decision::Deny(fb.clone()));
+                    }
+                });
+                ui.add_space(3.0);
+                let te = ui.add(egui::TextEdit::singleline(fb).id(fb_id).hint_text(tr!("perm.feedback_hint")).desired_width(f32::INFINITY));
+                if focus_fb {
+                    te.request_focus();
+                }
+                if te.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    decision = Some(Decision::Deny(fb.clone()));
+                }
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(if p.plan { tr!("perm.plan_keys") } else { tr!("perm.keys") }).size(9.5).color(theme::muted()));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.small_button(tr!("ask.terminal")).clicked() {
+                            skip = true;
+                        }
+                    });
+                });
+            });
+        if clicked.is_some() {
+            self.open_link = clicked;
+        }
+        if let Some(d) = decision {
+            crate::ask::decide(&self.state, id, d);
+            self.ask_feedback.remove(&id);
+        } else if skip {
+            crate::ask::skip(&self.state, id);
+            self.ask_feedback.remove(&id);
+        }
+    }
+
+    fn draw_questions(&mut self, ui: &mut egui::Ui, id: u64, qs: Vec<crate::ask::Question>, keys_ready: bool) {
         self.ask_drafts.retain(|k, _| *k >= id);
         let draft = self.ask_drafts.entry(id).or_insert_with(|| crate::ask::Draft::new(&qs));
         let mut submit = false;
@@ -1780,7 +1942,7 @@ impl MikuApp {
         let mut focus_other: Option<usize> = None;
         let mut moved = false;
         let digits = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
-        let (up, down, tab, back_tab, cmd_enter) = ui.input_mut(|i| {
+        let (up, down, tab, back_tab, cmd_enter) = if !keys_ready { Default::default() } else { ui.input_mut(|i| {
             (
                 i.consume_key(Modifiers::NONE, Key::ArrowUp),
                 i.consume_key(Modifiers::NONE, Key::ArrowDown),
@@ -1788,7 +1950,7 @@ impl MikuApp {
                 i.consume_key(Modifiers::SHIFT, Key::Tab),
                 i.consume_key(Modifiers::COMMAND, Key::Enter),
             )
-        });
+        }) };
         if up || down {
             if let Some(f) = focused.filter(|_| in_other.is_some()) {
                 ui.memory_mut(|m| m.surrender_focus(f));
@@ -1806,7 +1968,7 @@ impl MikuApp {
         if cmd_enter && draft.answers(&qs).is_some() {
             submit = true;
         }
-        if in_other.is_none() && !submit {
+        if keys_ready && in_other.is_none() && !submit {
             let (space, enter, digit) = ui.input_mut(|i| {
                 (
                     i.consume_key(Modifiers::NONE, Key::Space),
@@ -1934,7 +2096,6 @@ impl MikuApp {
             crate::ask::skip(&self.state, id);
             self.ask_drafts.remove(&id);
         }
-        true
     }
 
     fn draw_help(&mut self, ctx: &egui::Context) {

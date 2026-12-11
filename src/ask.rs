@@ -16,12 +16,38 @@ pub struct Question {
     pub options: Vec<Choice>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct Perm {
+    pub tool: String,
+    pub subject: String,
+    pub detail: String,
+    pub plan: bool,
+    pub rules: Vec<String>,
+    suggestions: Vec<Value>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Kind {
+    Questions(Vec<Question>),
+    Permission(Perm),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Decision {
+    Allow,
+    Always,
+    AcceptEdits,
+    Deny(String),
+}
+
 pub struct Ask {
     pub id: u64,
     pub sid: String,
-    pub questions: Vec<Question>,
+    pub kind: Kind,
     input: Value,
     req: Option<tiny_http::Request>,
+    dialog_seen: bool,
+    gone_at: Option<std::time::Instant>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -158,11 +184,127 @@ pub fn reply(input: &Value, answers: Map<String, Value>) -> Value {
     })
 }
 
+fn clip(text: &str, lines: usize) -> String {
+    let all: Vec<&str> = text.lines().collect();
+    let mut out: Vec<String> = all.iter().take(lines).map(|l| l.chars().take(400).collect()).collect();
+    if all.len() > lines {
+        out.push(format!("… (+{} lines)", all.len() - lines));
+    }
+    out.join("\n")
+}
+
+fn diff(old: &str, new: &str) -> String {
+    let mut out: Vec<String> = old.lines().map(|l| format!("- {l}")).collect();
+    out.extend(new.lines().map(|l| format!("+ {l}")));
+    out.join("\n")
+}
+
+fn rule_text(s: &Value) -> Vec<String> {
+    let str_of = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
+    match s.get("type").and_then(Value::as_str) {
+        Some("addRules" | "replaceRules") => s
+            .get("rules")
+            .and_then(Value::as_array)
+            .map(|rs| {
+                rs.iter()
+                    .map(|r| match str_of(r, "ruleContent") {
+                        c if c.is_empty() => str_of(r, "toolName"),
+                        c => format!("{}({c})", str_of(r, "toolName")),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        Some("addDirectories") => s
+            .get("directories")
+            .and_then(Value::as_array)
+            .map(|ds| ds.iter().filter_map(Value::as_str).map(|d| format!("dir {d}")).collect())
+            .unwrap_or_default(),
+        Some("setMode") => vec![format!("mode {}", str_of(s, "mode"))],
+        _ => vec![],
+    }
+}
+
+pub fn parse_perm(tool: &str, input: &Value, suggestions: &Value) -> Perm {
+    let f = |k: &str| input.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
+    let (subject, detail) = match tool {
+        "Bash" => (f("command"), f("description")),
+        "Edit" => (f("file_path"), clip(&diff(&f("old_string"), &f("new_string")), 40)),
+        "MultiEdit" => {
+            let edits = input.get("edits").and_then(Value::as_array).cloned().unwrap_or_default();
+            let text = edits
+                .iter()
+                .map(|e| {
+                    let g = |k: &str| e.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
+                    diff(&g("old_string"), &g("new_string"))
+                })
+                .collect::<Vec<_>>()
+                .join("\n…\n");
+            (f("file_path"), clip(&text, 40))
+        }
+        "Write" => (f("file_path"), clip(&f("content"), 30)),
+        "NotebookEdit" => (f("notebook_path"), clip(&f("new_source"), 30)),
+        "WebFetch" => (f("url"), f("prompt")),
+        "WebSearch" => (f("query"), String::new()),
+        "ExitPlanMode" => (String::new(), f("plan")),
+        "Read" => (f("file_path"), String::new()),
+        "Glob" | "Grep" => (f("pattern"), f("path")),
+        _ => (String::new(), clip(&serde_json::to_string_pretty(input).unwrap_or_default(), 30)),
+    };
+    let suggestions = suggestions.as_array().cloned().unwrap_or_default();
+    Perm {
+        tool: tool.to_string(),
+        subject,
+        detail,
+        plan: tool == "ExitPlanMode",
+        rules: suggestions.iter().flat_map(rule_text).collect(),
+        suggestions,
+    }
+}
+
+pub fn perm_reply(input: &Value, perm: &Perm, decision: &Decision) -> Value {
+    let mut d = match decision {
+        Decision::Deny(msg) => {
+            let msg = msg.trim();
+            if msg.is_empty() {
+                json!({ "behavior": "deny", "message": "The user denied this request.", "interrupt": true })
+            } else {
+                json!({ "behavior": "deny", "message": msg })
+            }
+        }
+        _ => json!({ "behavior": "allow" }),
+    };
+    if perm.plan && !matches!(decision, Decision::Deny(_)) {
+        d["updatedInput"] = input.clone();
+    }
+    match decision {
+        Decision::Always if !perm.suggestions.is_empty() => d["updatedPermissions"] = Value::Array(perm.suggestions.clone()),
+        Decision::AcceptEdits => d["updatedPermissions"] = json!([{ "type": "setMode", "mode": "acceptEdits", "destination": "session" }]),
+        _ => {}
+    }
+    json!({ "hookSpecificOutput": { "hookEventName": "PermissionRequest", "decision": d } })
+}
+
 pub fn push(state: &AppState, sid: &str, input: Value, req: tiny_http::Request) {
-    let Some(questions) = parse(&input) else {
+    match parse(&input) {
+        Some(qs) => insert(state, sid, Kind::Questions(qs), input, req),
+        None => {
+            let _ = req.respond(tiny_http::Response::empty(204));
+        }
+    }
+}
+
+pub fn push_perm(state: &AppState, sid: &str, payload: &Value, req: tiny_http::Request) {
+    let tool = payload.get("tool_name").and_then(Value::as_str).unwrap_or_default();
+    if tool.is_empty() || tool == "AskUserQuestion" {
         let _ = req.respond(tiny_http::Response::empty(204));
         return;
-    };
+    }
+    let input = payload.get("tool_input").cloned().unwrap_or(Value::Null);
+    let perm = parse_perm(tool, &input, payload.get("permission_suggestions").unwrap_or(&Value::Null));
+    insert(state, sid, Kind::Permission(perm), input, req);
+}
+
+fn insert(state: &AppState, sid: &str, kind: Kind, input: Value, req: tiny_http::Request) {
     let id = state.ask_seq.fetch_add(1, Ordering::SeqCst) + 1;
     let mut asks = state.asks.lock().unwrap();
     for old in asks.iter_mut().filter(|a| a.sid == sid) {
@@ -171,13 +313,13 @@ pub fn push(state: &AppState, sid: &str, input: Value, req: tiny_http::Request) 
         }
     }
     asks.retain(|a| a.sid != sid);
-    asks.push(Ask { id, sid: sid.to_string(), questions, input, req: Some(req) });
+    asks.push(Ask { id, sid: sid.to_string(), kind, input, req: Some(req), dialog_seen: false, gone_at: None });
     drop(asks);
     state.notify();
 }
 
-pub fn pending(state: &AppState, sid: &str) -> Option<(u64, Vec<Question>)> {
-    state.asks.lock().unwrap().iter().find(|a| a.sid == sid).map(|a| (a.id, a.questions.clone()))
+pub fn pending(state: &AppState, sid: &str) -> Option<(u64, Kind)> {
+    state.asks.lock().unwrap().iter().find(|a| a.sid == sid).map(|a| (a.id, a.kind.clone()))
 }
 
 pub fn latest(state: &AppState) -> Option<(u64, String)> {
@@ -190,15 +332,32 @@ fn take(state: &AppState, id: u64) -> Option<Ask> {
     Some(asks.remove(i))
 }
 
-pub fn answer(state: &AppState, id: u64, answers: Map<String, Value>) {
+fn respond_json(state: &AppState, id: u64, body: impl FnOnce(&Ask) -> Option<Value>) {
     if let Some(mut a) = take(state, id) {
         if let Some(r) = a.req.take() {
-            let body = reply(&a.input, answers).to_string();
-            let header = tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
-            let _ = r.respond(tiny_http::Response::from_string(body).with_header(header));
+            match body(&a) {
+                Some(v) => {
+                    let header = tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
+                    let _ = r.respond(tiny_http::Response::from_string(v.to_string()).with_header(header));
+                }
+                None => {
+                    let _ = r.respond(tiny_http::Response::empty(204));
+                }
+            }
         }
     }
     state.notify();
+}
+
+pub fn answer(state: &AppState, id: u64, answers: Map<String, Value>) {
+    respond_json(state, id, |a| Some(reply(&a.input, answers)));
+}
+
+pub fn decide(state: &AppState, id: u64, decision: Decision) {
+    respond_json(state, id, |a| match &a.kind {
+        Kind::Permission(p) => Some(perm_reply(&a.input, p, &decision)),
+        Kind::Questions(_) => None,
+    });
 }
 
 pub fn skip(state: &AppState, id: u64) {
@@ -208,6 +367,54 @@ pub fn skip(state: &AppState, id: u64) {
         }
     }
     state.notify();
+}
+
+pub fn drop_tool(state: &AppState, sid: &str, tool: &str) {
+    let ids: Vec<u64> = state
+        .asks
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|a| a.sid == sid)
+        .filter(|a| match &a.kind {
+            Kind::Permission(p) => p.tool == tool,
+            Kind::Questions(_) => tool == "AskUserQuestion",
+        })
+        .map(|a| a.id)
+        .collect();
+    for id in ids {
+        skip(state, id);
+    }
+}
+
+pub fn shows_dialog(screen: &str) -> bool {
+    let tail: Vec<&str> = screen.lines().rev().take(40).collect();
+    let text = tail.join("\n").to_lowercase();
+    ["do you want to", "would you like to proceed", "don't ask again", "esc to cancel", "enter to confirm"].iter().any(|m| text.contains(m))
+}
+
+pub fn watch_terminal(state: &AppState) {
+    let pending: Vec<(u64, String)> =
+        state.asks.lock().unwrap().iter().filter(|a| matches!(a.kind, Kind::Permission(_))).map(|a| (a.id, a.sid.clone())).collect();
+    let mut gone = vec![];
+    for (id, sid) in pending {
+        let Some(text) = crate::sessions::screen_text(state, &sid) else { continue };
+        let shown = shows_dialog(&text);
+        let mut asks = state.asks.lock().unwrap();
+        let Some(a) = asks.iter_mut().find(|a| a.id == id) else { continue };
+        if shown {
+            a.dialog_seen = true;
+            a.gone_at = None;
+        } else if a.dialog_seen {
+            let at = *a.gone_at.get_or_insert_with(std::time::Instant::now);
+            if at.elapsed() > std::time::Duration::from_millis(700) {
+                gone.push(id);
+            }
+        }
+    }
+    for id in gone {
+        skip(state, id);
+    }
 }
 
 pub fn drop_for(state: &AppState, sid: &str) {
@@ -283,6 +490,40 @@ mod tests {
         assert_eq!(d.next_unanswered(&qs), None);
         d.jump_question(&qs, true);
         assert_eq!(d.cursor, (0, 0));
+    }
+
+    #[test]
+    fn permission_replies() {
+        let input = json!({"command": "rm -rf node_modules", "description": "Remove deps"});
+        let sugg = json!([{"type": "addRules", "rules": [{"toolName": "Bash", "ruleContent": "rm -rf node_modules"}], "behavior": "allow", "destination": "localSettings"}]);
+        let p = parse_perm("Bash", &input, &sugg);
+        assert_eq!(p.subject, "rm -rf node_modules");
+        assert_eq!(p.rules, vec!["Bash(rm -rf node_modules)".to_string()]);
+        let allow = perm_reply(&input, &p, &Decision::Allow);
+        assert_eq!(allow["hookSpecificOutput"]["hookEventName"], "PermissionRequest");
+        assert_eq!(allow["hookSpecificOutput"]["decision"], json!({"behavior": "allow"}));
+        let always = perm_reply(&input, &p, &Decision::Always);
+        assert_eq!(always["hookSpecificOutput"]["decision"]["updatedPermissions"], sugg);
+        let deny = perm_reply(&input, &p, &Decision::Deny("use pnpm".into()));
+        assert_eq!(deny["hookSpecificOutput"]["decision"], json!({"behavior": "deny", "message": "use pnpm"}));
+        let stop = perm_reply(&input, &p, &Decision::Deny(" ".into()));
+        assert_eq!(stop["hookSpecificOutput"]["decision"]["interrupt"], true);
+
+        let plan_in = json!({"plan": "1. do it"});
+        let plan = parse_perm("ExitPlanMode", &plan_in, &Value::Null);
+        assert!(plan.plan && plan.rules.is_empty());
+        let ok = perm_reply(&plan_in, &plan, &Decision::AcceptEdits);
+        assert_eq!(ok["hookSpecificOutput"]["decision"]["updatedInput"], plan_in);
+        assert_eq!(ok["hookSpecificOutput"]["decision"]["updatedPermissions"][0]["mode"], "acceptEdits");
+
+        let edit = parse_perm("Edit", &json!({"file_path": "/a.rs", "old_string": "x", "new_string": "y"}), &Value::Null);
+        assert_eq!(edit.detail, "- x\n+ y");
+    }
+
+    #[test]
+    fn detects_permission_dialog() {
+        assert!(shows_dialog("Bash command\n  rm x\nDo you want to proceed?\n❯ 1. Yes\n  2. No\nEsc to cancel"));
+        assert!(!shows_dialog("⏺ Done.\n> "));
     }
 
     #[test]
