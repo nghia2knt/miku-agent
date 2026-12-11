@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -125,6 +125,8 @@ pub struct AppState {
     pub say: Mutex<Option<Say>>,
     pub plan: Mutex<Option<crate::plan::PlanUsage>>,
     pub sessions_path: PathBuf,
+    pub asks: Mutex<Vec<crate::ask::Ask>>,
+    pub ask_seq: AtomicU64,
     saved: Mutex<String>,
     waker: Mutex<Option<Waker>>,
 }
@@ -170,6 +172,8 @@ impl AppState {
             say: Mutex::new(None),
             plan: Mutex::new(crate::plan::load(&dir)),
             sessions_path: dir.join("sessions.json"),
+            asks: Mutex::new(Vec::new()),
+            ask_seq: AtomicU64::new(0),
             saved: Mutex::new(String::new()),
             waker: Mutex::new(None),
         })
@@ -376,13 +380,21 @@ fn spawn_with(state: &Arc<AppState>, cwd: String, name: Option<String>, resume: 
     state.persist_sessions();
 
     let st = state.clone();
+    let id_r = id.clone();
     std::thread::spawn(move || {
         let mut buf = [0u8; 16 * 1024];
         loop {
             match reader.read(&mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    screen.lock().unwrap().process(&buf[..n]);
+                    let reply = {
+                        let mut p = screen.lock().unwrap();
+                        p.process(&buf[..n]);
+                        crate::term::replies(&buf[..n], p.screen())
+                    };
+                    if !reply.is_empty() {
+                        let _ = write(&st, &id_r, &reply);
+                    }
                     st.notify();
                 }
             }
@@ -399,6 +411,7 @@ fn spawn_with(state: &Arc<AppState>, cwd: String, name: Option<String>, resume: 
             s.notice = Some(tr!("session.exited_code", code = code));
         });
         push_chat(&st, &id_w, "system", tr!("session.exited_code", code = code));
+        crate::ask::drop_for(&st, &id_w);
         st.notify();
     });
 

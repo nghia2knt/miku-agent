@@ -35,6 +35,38 @@ fn color(c: vt100::Color, default: Color32) -> Color32 {
     }
 }
 
+pub fn replies(data: &[u8], scr: &vt100::Screen) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + 1 < data.len() {
+        if data[i] != 0x1b || data[i + 1] != b'[' {
+            i += 1;
+            continue;
+        }
+        let start = i + 2;
+        let mut j = start;
+        while j < data.len() && (0x30..=0x3f).contains(&data[j]) {
+            j += 1;
+        }
+        if j >= data.len() {
+            break;
+        }
+        match (&data[start..j], data[j]) {
+            (b"" | b"0", b'c') => out.extend_from_slice(b"\x1b[?62;22c"),
+            (b">" | b">0", b'c') => out.extend_from_slice(b"\x1b[>0;10;1c"),
+            (b"5", b'n') => out.extend_from_slice(b"\x1b[0n"),
+            (b"6", b'n') => {
+                let (r, c) = scr.cursor_position();
+                out.extend_from_slice(format!("\x1b[{};{}R", r + 1, c + 1).as_bytes());
+            }
+            (b">" | b">0", b'q') => out.extend_from_slice(b"\x1bP>|Ani Agent\x1b\\"),
+            _ => {}
+        }
+        i = j + 1;
+    }
+    out
+}
+
 fn key_bytes(key: Key, m: egui::Modifiers, app_cursor: bool) -> Option<Vec<u8>> {
     let arrow = |c: char| Some(if app_cursor { format!("\x1bO{c}") } else { format!("\x1b[{c}") }.into_bytes());
     if m.ctrl && !m.command {
@@ -343,5 +375,18 @@ impl TermView {
                 crate::theme::waiting(),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::replies;
+
+    #[test]
+    fn answers_terminal_queries() {
+        let p = vt100::Parser::new(10, 40, 0);
+        let r = replies(b"x\x1b[>0q\x1b[?u\x1b]7501;?\x07\x1b[c\x1b[6n", p.screen());
+        assert_eq!(r, b"\x1bP>|Ani Agent\x1b\\\x1b[?62;22c\x1b[1;1R".to_vec());
+        assert!(replies(b"\x1b[31mhello\x1b[2J", p.screen()).is_empty());
     }
 }

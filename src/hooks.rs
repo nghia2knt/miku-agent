@@ -23,7 +23,14 @@ pub fn write_settings(path: &Path) -> std::io::Result<()> {
         if matches!(*ev, "PreToolUse" | "PostToolUse") {
             matcher["matcher"] = json!("*");
         }
-        hooks.insert(ev.to_string(), json!([matcher]));
+        let mut list = vec![matcher];
+        if *ev == "PreToolUse" {
+            let ask = "[ -n \"$MIKU_AGENT_PORT\" ] && curl -s -m 3550 -X POST \
+                 -H \"X-Miku-Token: $MIKU_AGENT_TOKEN\" -H 'Content-Type: application/json' \
+                 --data-binary @- \"http://127.0.0.1:$MIKU_AGENT_PORT/hook?sid=$MIKU_AGENT_SID&ev=Ask\" 2>/dev/null; exit 0";
+            list.push(json!({ "matcher": "AskUserQuestion", "hooks": [{ "type": "command", "command": ask, "timeout": 3600 }] }));
+        }
+        hooks.insert(ev.to_string(), json!(list));
     }
     let dir = path.parent().ok_or_else(|| std::io::Error::other("no parent"))?;
     std::fs::create_dir_all(dir)?;
@@ -51,8 +58,17 @@ pub fn start_server(state: Arc<AppState>) -> Result<(), String> {
             let (sid, ev) = parse_query(req.url());
             let mut body = String::new();
             let _ = req.as_reader().take(4 * 1024 * 1024).read_to_string(&mut body);
-            let _ = req.respond(tiny_http::Response::empty(204));
             let payload: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+            if ev.as_deref() == Some("Ask") {
+                match sid {
+                    Some(sid) => crate::ask::push(&state, &sid, payload.get("tool_input").cloned().unwrap_or(Value::Null), req),
+                    None => {
+                        let _ = req.respond(tiny_http::Response::empty(204));
+                    }
+                }
+                continue;
+            }
+            let _ = req.respond(tiny_http::Response::empty(204));
             if ev.as_deref() == Some("StatusLine") {
                 if let Some(p) = crate::plan::parse(&payload, now_ms()) {
                     let changed = state.plan.lock().unwrap().as_ref().map(|o| o.five_hour != p.five_hour || o.seven_day != p.seven_day).unwrap_or(true);
@@ -95,6 +111,9 @@ fn handle(state: &Arc<AppState>, sid: &str, ev: &str, p: &Value) {
     let claude_sid = str_field(p, "session_id");
     let tool_name = p.get("tool_name").and_then(Value::as_str).unwrap_or("").to_string();
     let tool_input = p.get("tool_input").cloned().unwrap_or(Value::Null);
+    if matches!(ev, "UserPromptSubmit" | "Stop") || (ev == "PostToolUse" && tool_name == "AskUserQuestion") {
+        crate::ask::drop_for(state, sid);
+    }
     let updated = state.update(sid, |s| {
         if transcript.is_some() {
             s.transcript_path = transcript.clone();

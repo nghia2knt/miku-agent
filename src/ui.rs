@@ -90,6 +90,8 @@ pub struct MikuApp {
     settings: crate::settings::SettingsUi,
     open_link: Option<crate::links::Target>,
     theme_gen: u64,
+    ask_drafts: std::collections::HashMap<u64, crate::ask::Draft>,
+    ask_seen: u64,
 }
 
 fn status_color(s: &SessionInfo) -> Color32 {
@@ -193,6 +195,39 @@ fn inline_job(text: &str, size: f32, color: Color32) -> LayoutJob {
         }
     }
     job
+}
+
+fn option_row(ui: &mut egui::Ui, salt: (u64, usize, usize), multi: bool, on: bool, cur: bool, label: &str, desc: &str) -> egui::Response {
+    let fill = match (on, cur) {
+        (true, _) => theme::accent().gamma_multiply(0.18),
+        (false, true) => Color32::from_white_alpha(16),
+        _ => Color32::from_white_alpha(6),
+    };
+    let stroke = match (on, cur) {
+        (_, true) => Stroke::new(2.0, theme::accent()),
+        (true, false) => Stroke::new(1.0, theme::accent().gamma_multiply(0.7)),
+        _ => Stroke::new(1.0, theme::muted().gamma_multiply(0.35)),
+    };
+    let inner = Frame::new().fill(fill).stroke(stroke).corner_radius(6).inner_margin(Margin::symmetric(8, 5)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            let mark = match (multi, on) {
+                (true, true) => "☑",
+                (true, false) => "☐",
+                (false, true) => "◉",
+                (false, false) => "○",
+            };
+            ui.label(RichText::new(mark).size(14.0).color(if on { theme::accent() } else { theme::muted() }));
+            ui.vertical(|ui| {
+                ui.add(egui::Label::new(RichText::new(label).size(12.0).color(theme::text()).strong()).wrap().selectable(false));
+                if !desc.is_empty() {
+                    ui.add(egui::Label::new(RichText::new(desc).size(10.5).color(theme::muted())).wrap().selectable(false));
+                }
+            });
+        });
+    });
+    ui.add_space(3.0);
+    ui.interact(inner.response.rect, egui::Id::unique(("ask-opt", salt)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 fn code_block(ui: &mut egui::Ui, text: &str, color: Color32) {
@@ -321,6 +356,8 @@ impl MikuApp {
             settings: crate::settings::SettingsUi::new(),
             open_link: None,
             theme_gen: theme::generation(),
+            ask_drafts: Default::default(),
+            ask_seen: 0,
             hist: None,
             panel_open: false,
             panel_id: None,
@@ -1347,7 +1384,10 @@ impl MikuApp {
             if show_picker {
                 self.draw_picker(ui);
             } else if let Some(s) = &cur {
-                self.draw_log(ui, s);
+                let in_panel = self.panel_open && self.panel_id.as_deref() == Some(s.id.as_str());
+                if in_panel || !self.draw_ask(ui, &s.id) {
+                    self.draw_log(ui, s);
+                }
             }
         });
 
@@ -1711,6 +1751,192 @@ impl MikuApp {
         }
     }
 
+    fn check_ask(&mut self, ctx: &egui::Context) {
+        let Some((id, sid)) = crate::ask::latest(&self.state) else { return };
+        if id <= self.ask_seen {
+            return;
+        }
+        self.ask_seen = id;
+        let in_panel = self.panel_open && self.panel_id.as_deref() == Some(sid.as_str());
+        if !in_panel {
+            self.set_chat(ctx, true);
+            self.select(&sid);
+            self.picker_open = false;
+        }
+    }
+
+    fn draw_ask(&mut self, ui: &mut egui::Ui, sid: &str) -> bool {
+        let Some((id, qs)) = crate::ask::pending(&self.state, sid) else { return false };
+        self.ask_drafts.retain(|k, _| *k >= id);
+        let draft = self.ask_drafts.entry(id).or_insert_with(|| crate::ask::Draft::new(&qs));
+        let mut submit = false;
+        let mut skip = false;
+        let other_id = |qi: usize| egui::Id::unique(("ask-other", id, qi));
+        let focused = ui.memory(|m| m.focused());
+        let in_other = focused.and_then(|f| (0..qs.len()).find(|&qi| other_id(qi) == f));
+        if let (Some(f), None) = (focused, in_other) {
+            ui.memory_mut(|m| m.surrender_focus(f));
+        }
+        let mut focus_other: Option<usize> = None;
+        let mut moved = false;
+        let digits = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
+        let (up, down, tab, back_tab, cmd_enter) = ui.input_mut(|i| {
+            (
+                i.consume_key(Modifiers::NONE, Key::ArrowUp),
+                i.consume_key(Modifiers::NONE, Key::ArrowDown),
+                i.consume_key(Modifiers::NONE, Key::Tab),
+                i.consume_key(Modifiers::SHIFT, Key::Tab),
+                i.consume_key(Modifiers::COMMAND, Key::Enter),
+            )
+        });
+        if up || down {
+            if let Some(f) = focused.filter(|_| in_other.is_some()) {
+                ui.memory_mut(|m| m.surrender_focus(f));
+            }
+            draft.move_cursor(&qs, down);
+            moved = true;
+        }
+        if tab || back_tab {
+            if let Some(f) = focused.filter(|_| in_other.is_some()) {
+                ui.memory_mut(|m| m.surrender_focus(f));
+            }
+            draft.jump_question(&qs, tab);
+            moved = true;
+        }
+        if cmd_enter && draft.answers(&qs).is_some() {
+            submit = true;
+        }
+        if in_other.is_none() && !submit {
+            let (space, enter, digit) = ui.input_mut(|i| {
+                (
+                    i.consume_key(Modifiers::NONE, Key::Space),
+                    i.consume_key(Modifiers::NONE, Key::Enter),
+                    digits.iter().position(|k| i.consume_key(Modifiers::NONE, *k)),
+                )
+            });
+            let (qi, row) = draft.cursor;
+            let q = &qs[qi];
+            if let Some(n) = digit.filter(|n| *n <= q.options.len()) {
+                if draft.activate(&qs, n) {
+                    focus_other = Some(qi);
+                } else if !q.multi {
+                    if let Some(next) = draft.next_unanswered(&qs) {
+                        draft.cursor = (next, 0);
+                    }
+                }
+                moved = true;
+            } else if space {
+                if draft.activate(&qs, row) {
+                    focus_other = Some(qi);
+                }
+            } else if enter {
+                if !q.multi && !draft.is_on(&qs, qi, row) {
+                    if draft.activate(&qs, row) {
+                        focus_other = Some(qi);
+                    }
+                }
+                if focus_other.is_none() {
+                    if draft.answers(&qs).is_some() {
+                        submit = true;
+                    } else if let Some(next) = draft.next_unanswered(&qs).filter(|_| draft.answer(q, qi).is_some()) {
+                        draft.cursor = (next, 0);
+                        moved = true;
+                    }
+                }
+            }
+        }
+        Frame::new()
+            .fill(theme::accent().gamma_multiply(0.07))
+            .stroke(Stroke::new(1.0, theme::accent().gamma_multiply(0.5)))
+            .corner_radius(8)
+            .inner_margin(Margin::same(10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let title = self.state.config.lock().unwrap().project.user_title.clone();
+                ui.label(RichText::new(format!("❓ {}", crate::mood::address(&tr!("ask.title"), &title))).strong().size(13.0).color(theme::accent()));
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical().id_salt(("ask", id)).max_height((ui.available_height() * 0.6).max(160.0)).auto_shrink([false, true]).show(ui, |ui| {
+                    for (qi, q) in qs.iter().enumerate() {
+                        if qi > 0 {
+                            ui.add_space(6.0);
+                            ui.separator();
+                        }
+                        ui.horizontal(|ui| {
+                            if !q.header.is_empty() {
+                                Frame::new().fill(theme::accent().gamma_multiply(0.2)).corner_radius(4).inner_margin(Margin::symmetric(6, 1)).show(ui, |ui| {
+                                    ui.label(RichText::new(&q.header).size(10.0).strong().color(theme::accent()));
+                                });
+                            }
+                            ui.label(RichText::new(if q.multi { tr!("ask.multi") } else { tr!("ask.single") }).size(9.5).color(theme::muted()));
+                        });
+                        ui.add(egui::Label::new(RichText::new(&q.question).size(12.5).strong().color(theme::text())).wrap());
+                        ui.add_space(3.0);
+                        let other_label = tr!("ask.other");
+                        for row in 0..=q.options.len() {
+                            let (label, desc) = match q.options.get(row) {
+                                Some(o) => (format!("{}. {}", row + 1, o.label), o.description.as_str()),
+                                None => (format!("{}. {other_label}", row + 1), ""),
+                            };
+                            let cur = draft.cursor == (qi, row);
+                            let r = option_row(ui, (id, qi, row), q.multi, draft.is_on(&qs, qi, row), cur, &label, desc);
+                            if cur && moved {
+                                r.scroll_to_me(None);
+                            }
+                            if r.clicked() {
+                                draft.cursor = (qi, row);
+                                if draft.activate(&qs, row) {
+                                    focus_other = Some(qi);
+                                }
+                            }
+                        }
+                        if draft.other_on[qi] {
+                            let te = ui.add(
+                                egui::TextEdit::singleline(&mut draft.other[qi])
+                                    .id(other_id(qi))
+                                    .hint_text(tr!("ask.other_hint"))
+                                    .desired_width(f32::INFINITY),
+                            );
+                            if focus_other == Some(qi) {
+                                te.request_focus();
+                            }
+                            if te.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                                if draft.answers(&qs).is_some() {
+                                    submit = true;
+                                } else if let Some(next) = draft.next_unanswered(&qs) {
+                                    draft.cursor = (next, 0);
+                                }
+                            }
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+                let ready = draft.answers(&qs).is_some();
+                ui.horizontal(|ui| {
+                    let send = egui::Button::new(RichText::new(tr!("ask.submit")).color(theme::on_accent()).strong()).fill(theme::accent());
+                    let r = ui.add_enabled(ready, send);
+                    if !ready {
+                        r.on_disabled_hover_text(tr!("ask.missing"));
+                    } else if r.clicked() {
+                        submit = true;
+                    }
+                    if ui.button(tr!("ask.terminal")).clicked() {
+                        skip = true;
+                    }
+                });
+                ui.label(RichText::new(tr!("ask.keys")).size(9.5).color(theme::muted()));
+            });
+        if submit {
+            if let Some(a) = self.ask_drafts.get(&id).and_then(|d| d.answers(&qs)) {
+                crate::ask::answer(&self.state, id, a);
+                self.ask_drafts.remove(&id);
+            }
+        } else if skip {
+            crate::ask::skip(&self.state, id);
+            self.ask_drafts.remove(&id);
+        }
+        true
+    }
+
     fn draw_help(&mut self, ctx: &egui::Context) {
         egui::Window::new(tr!("help.title")).id(egui::Id::unique("help-window"))
             .collapsible(false)
@@ -1881,6 +2107,9 @@ impl MikuApp {
                     });
                 });
                 ui.add_space(4.0);
+                if self.draw_ask(ui, &s.id) {
+                    ui.add_space(6.0);
+                }
                 self.term.show(ui, &self.state, &s.id);
             });
         });
@@ -1912,6 +2141,7 @@ impl eframe::App for MikuApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.check_ask(&ctx);
         if ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
         }

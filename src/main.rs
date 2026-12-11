@@ -1,5 +1,6 @@
 #[macro_use]
 mod i18n;
+mod ask;
 mod autostart;
 mod config;
 mod feed;
