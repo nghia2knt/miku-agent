@@ -1436,7 +1436,8 @@ impl MikuApp {
             String::new()
         };
         ui.horizontal(|ui| {
-            if let Some(p) = cur.as_ref().filter(|_| !show_picker).and_then(|s| s.context_pct) {
+            let term_mode = self.state.config.lock().unwrap().project.chat_terminal;
+            if let Some(p) = cur.as_ref().filter(|_| !show_picker && !term_mode).and_then(|s| s.context_pct) {
                 ctx_meter(ui, p, 9.5);
             }
             ui.add(egui::Label::new(RichText::new(sub).size(9.5).color(theme::muted())).truncate());
