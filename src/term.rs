@@ -35,21 +35,6 @@ fn color(c: vt100::Color, default: Color32) -> Color32 {
     }
 }
 
-fn is_ctrl_c(e: &egui::Event) -> Option<bool> {
-    match e {
-        egui::Event::Key { key: Key::C, pressed: true, modifiers, .. } if modifiers.ctrl && !modifiers.mac_cmd => Some(modifiers.shift),
-        _ => None,
-    }
-}
-
-pub fn ctrl_copy(ctx: &egui::Context) {
-    ctx.input_mut(|i| {
-        if i.events.iter().any(|e| is_ctrl_c(e).is_some()) && !i.events.iter().any(|e| matches!(e, egui::Event::Copy)) {
-            i.events.push(egui::Event::Copy);
-        }
-    });
-}
-
 fn key_bytes(key: Key, m: egui::Modifiers, app_cursor: bool) -> Option<Vec<u8>> {
     let arrow = |c: char| Some(if app_cursor { format!("\x1bO{c}") } else { format!("\x1b[{c}") }.into_bytes());
     if m.ctrl && !m.command {
@@ -219,7 +204,7 @@ impl TermView {
         let mut copy = false;
         let mut select_all = false;
         resp.context_menu(|ui| {
-            if ui.add_enabled(self.sel.is_some(), egui::Button::new(tr!("term.copy")).shortcut_text("⌘C / ⌃C")).clicked() {
+            if ui.add_enabled(self.sel.is_some(), egui::Button::new(tr!("term.copy")).shortcut_text("⌘C")).clicked() {
                 copy = true;
                 ui.close();
             }
@@ -243,9 +228,8 @@ impl TermView {
             let (r, c) = scr.size();
             self.sel = Some(((0, 0), (r as i32 - 1, c.saturating_sub(1))));
         }
-        let has_sel = self.sel.is_some_and(|(a, b)| a != b);
         if copy {
-            if let Some((a, b)) = self.sel.filter(|_| has_sel) {
+            if let Some((a, b)) = self.sel {
                 let text = selected_text(scr, a, b);
                 if !text.is_empty() {
                     ui.ctx().copy_text(text);
@@ -269,7 +253,6 @@ impl TermView {
                             }
                         }
                         egui::Event::Ime(egui::ImeEvent::Commit(t)) => out.extend_from_slice(t.as_bytes()),
-                        e if is_ctrl_c(e).is_some_and(|shift| shift || has_sel) => {}
                         egui::Event::Key { key, pressed: true, modifiers, .. } if !modifiers.command => {
                             if let Some(b) = key_bytes(*key, *modifiers, app_cursor) {
                                 out.extend_from_slice(&b);
