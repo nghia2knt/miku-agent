@@ -56,6 +56,7 @@ pub struct ProjectConfig {
     pub avatar_scale: f64,
     pub theme: crate::theme::Theme,
     pub launch_at_login: bool,
+    pub chat_terminal: bool,
     pub user_title: String,
     pub claude_command: String,
     pub workspace: String,
@@ -71,6 +72,7 @@ impl Default for ProjectConfig {
             avatar_scale: 1.0,
             theme: crate::theme::Theme::default(),
             launch_at_login: true,
+            chat_terminal: false,
             user_title: String::new(),
             claude_command: "claude".into(), workspace: "~/.miku-agent/workspace".into(), projects: Vec::new(),
         }

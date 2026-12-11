@@ -87,6 +87,13 @@ pub fn start_server(state: Arc<AppState>) -> Result<(), String> {
             }
             let _ = req.respond(tiny_http::Response::empty(204));
             if ev.as_deref() == Some("StatusLine") {
+                if let (Some(sid), Some(pct)) = (sid.as_deref(), crate::plan::context_used(&payload)) {
+                    let before = state.list().into_iter().find(|s| s.id == sid).and_then(|s| s.context_pct);
+                    if before != Some(pct) {
+                        state.update(sid, |s| s.context_pct = Some(pct));
+                        state.notify();
+                    }
+                }
                 if let Some(p) = crate::plan::parse(&payload, now_ms()) {
                     let changed = state.plan.lock().unwrap().as_ref().map(|o| o.five_hour != p.five_hour || o.seven_day != p.seven_day).unwrap_or(true);
                     crate::plan::save(&crate::sessions::app_dir(), &p);
@@ -292,7 +299,7 @@ fn check_screens(state: &Arc<AppState>) -> bool {
             (s.status == Status::Starting && now_ms() - s.started_at > START_TIMEOUT_MS)
                 .then(|| tr!("hook.not_ready"))
         });
-        if crate::ask::is_trust_dialog(&text) {
+        if crate::ask::is_trust_dialog(&text) && !crate::ask::native_terminal(state) {
             crate::ask::push_trust(state, &s.id, &s.cwd);
         } else {
             crate::ask::drop_trust(state, &s.id);

@@ -78,6 +78,7 @@ pub struct MikuApp {
     panel_open: bool,
     panel_id: Option<String>,
     term: TermView,
+    chat_term: TermView,
     positioned: bool,
     last_saved: Instant,
     pub tray_title: Option<String>,
@@ -106,6 +107,22 @@ fn status_color(s: &SessionInfo) -> Color32 {
         Status::Working => theme::working(),
         Status::NeedsInput => theme::waiting(),
     }
+}
+
+fn ctx_color(pct: u8) -> Color32 {
+    match pct {
+        0..=49 => theme::done(),
+        50..=64 => theme::waiting(),
+        65..=79 => Color32::from_rgb(255, 135, 0),
+        _ => theme::alert(),
+    }
+}
+
+fn ctx_meter(ui: &mut egui::Ui, pct: u8, size: f32) {
+    let filled = (pct as usize / 10).min(10);
+    let skull = if pct >= 80 { "💀 " } else { "" };
+    let text = format!("{skull}{}{} {pct}%", "█".repeat(filled), "░".repeat(10 - filled));
+    ui.label(RichText::new(text).font(FontId::monospace(size)).color(ctx_color(pct))).on_hover_text(tr!("chat.ctx_tip"));
 }
 
 fn fmt_num(n: u64) -> String {
@@ -234,16 +251,45 @@ fn option_row(ui: &mut egui::Ui, salt: (u64, usize, usize), multi: bool, on: boo
 }
 
 fn code_block(ui: &mut egui::Ui, text: &str, color: Color32) {
-    Frame::new()
+    let frame = Frame::new()
         .fill(Color32::from_black_alpha(110))
         .corner_radius(5)
-        .inner_margin(Margin::symmetric(7, 5))
+        .inner_margin(Margin { left: 7, right: 26, top: 5, bottom: 5 })
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             egui::ScrollArea::horizontal().id_salt(text.len() ^ text.as_ptr() as usize).show(ui, |ui| {
                 ui.add(egui::Label::new(RichText::new(text).font(FontId::monospace(10.5)).color(color)).extend());
             });
         });
+    let rect = frame.response.rect;
+    let id = egui::Id::unique(("code-copy", text));
+    let now = ui.input(|i| i.time);
+    let copied_at: Option<f64> = ui.data(|d| d.get_temp(id));
+    let copied = copied_at.is_some_and(|t| now - t < 1.5);
+    let hovered = ui.rect_contains_pointer(rect);
+    let btn = Rect::from_min_size(Pos2::new(rect.max.x - 22.0, rect.min.y + 3.0), Vec2::splat(18.0));
+    let r = ui.interact(btn, id.with("btn"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr!("term.copy"));
+    let (icon, tint) = if copied {
+        ("✔", theme::done())
+    } else if r.hovered() {
+        ("📋", theme::text())
+    } else if hovered {
+        ("📋", theme::muted())
+    } else {
+        ("📋", theme::muted().gamma_multiply(0.5))
+    };
+    let p = ui.painter();
+    if r.hovered() || copied {
+        p.rect_filled(btn, 4, Color32::from_white_alpha(18));
+    }
+    p.text(btn.center(), egui::Align2::CENTER_CENTER, icon, FontId::proportional(11.0), tint);
+    if r.clicked() {
+        ui.ctx().copy_text(text.to_string());
+        ui.data_mut(|d| d.insert_temp(id, now));
+    }
+    if copied {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(300));
+    }
 }
 
 fn linked_text(ui: &mut egui::Ui, text: &str, size: f32, color: Color32, cwd: &str, clicked: &mut Option<crate::links::Target>) {
@@ -368,6 +414,7 @@ impl MikuApp {
             panel_open: false,
             panel_id: None,
             term: TermView::new(),
+            chat_term: TermView::new(),
             positioned: false,
             last_saved: Instant::now(),
             tray_title: None,
@@ -766,7 +813,8 @@ impl MikuApp {
         if picker_shown && self.picker_stage == 1 && consume(Modifiers::NONE, Key::Escape) {
             self.picker_back();
         }
-        if consume(Modifiers::NONE, Key::Escape) {
+        let term_owns_esc = !picker_shown && self.state.config.lock().unwrap().project.chat_terminal;
+        if !term_owns_esc && consume(Modifiers::NONE, Key::Escape) {
             if self.picker_open && !self.state.list().is_empty() {
                 self.picker_open = false;
                 self.pending = None;
@@ -1253,7 +1301,9 @@ impl MikuApp {
                         if let (Status::Working, Some(t)) = (s.status, s.turn_started_at) {
                             st += &format!(" {}", fmt_dur(now - t));
                         }
-                        if let Some(c) = s.context_tokens {
+                        if let Some(p) = s.context_pct {
+                            st += &format!(" · {p}%");
+                        } else if let Some(c) = s.context_tokens {
                             st += &format!(" · {}", fmt_num(c));
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1303,7 +1353,7 @@ impl MikuApp {
 
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            let tabs_w = (ui.available_width() - 190.0).max(80.0);
+            let tabs_w = (ui.available_width() - 218.0).max(80.0);
             egui::ScrollArea::horizontal().id_salt("chat-tabs").max_width(tabs_w).auto_shrink([true, true]).show(ui, |ui| {
             ui.horizontal(|ui| {
             for s in list {
@@ -1340,7 +1390,15 @@ impl MikuApp {
                         self.menu_action = Some((s.id.clone(), SessAction::VsCode));
                     }
                 }
-                if ui.selectable_label(self.screen_forced, "▣").on_hover_text(tr!("chat.screen")).clicked() {
+                let term_mode = self.state.config.lock().unwrap().project.chat_terminal;
+                if ui.selectable_label(term_mode, RichText::new(">_").monospace()).on_hover_text(tr!("chat.term_mode")).clicked() {
+                    match self.state.update_project(|p| p.chat_terminal = !term_mode) {
+                        Ok(()) if !term_mode => crate::ask::clear_all(&self.state),
+                        Ok(()) => {}
+                        Err(e) => self.err(e),
+                    }
+                }
+                if !term_mode && ui.selectable_label(self.screen_forced, "▣").on_hover_text(tr!("chat.screen")).clicked() {
                     self.screen_forced = !self.screen_forced;
                 }
                 if ui.add(egui::Button::new(RichText::new(tr!("chat.new")).color(theme::accent()).strong())).clicked() {
@@ -1364,7 +1422,7 @@ impl MikuApp {
                 parts.push(t.clone());
             }
             parts.push(home(&s.cwd));
-            if let Some(c) = s.context_tokens {
+            if let (None, Some(c)) = (s.context_pct, s.context_tokens) {
                 parts.push(format!("ctx {}", fmt_num(c)));
             }
             if let Some(k) = &s.skill {
@@ -1377,8 +1435,24 @@ impl MikuApp {
         } else {
             String::new()
         };
-        ui.add(egui::Label::new(RichText::new(sub).size(9.5).color(theme::muted())).truncate());
+        ui.horizontal(|ui| {
+            if let Some(p) = cur.as_ref().filter(|_| !show_picker).and_then(|s| s.context_pct) {
+                ctx_meter(ui, p, 9.5);
+            }
+            ui.add(egui::Label::new(RichText::new(sub).size(9.5).color(theme::muted())).truncate());
+        });
         ui.separator();
+
+        let term_mode = self.state.config.lock().unwrap().project.chat_terminal;
+        if let Some(s) = cur.as_ref().filter(|_| term_mode && !show_picker) {
+            let in_panel = self.panel_open && self.panel_id.as_deref() == Some(s.id.as_str());
+            if in_panel {
+                ui.centered_and_justified(|ui| ui.label(RichText::new(tr!("chat.in_panel")).color(theme::muted())));
+            } else {
+                self.chat_term.show(ui, &self.state, &s.id);
+            }
+            return;
+        }
 
         let bottom_h = 74.0
             + if !show_picker && cur.as_ref().map(|s| matches!(s.status, Status::Working | Status::Starting | Status::NeedsInput)).unwrap_or(false) { 20.0 } else { 0.0 }
@@ -1780,6 +1854,9 @@ impl MikuApp {
     }
 
     fn draw_ask(&mut self, ui: &mut egui::Ui, sid: &str) -> bool {
+        if crate::ask::native_terminal(&self.state) {
+            return false;
+        }
         let Some((id, kind)) = crate::ask::pending(&self.state, sid) else { return false };
         self.ask_since.retain(|k, _| *k >= id);
         self.ask_feedback.retain(|k, _| *k >= id);
@@ -2264,7 +2341,9 @@ impl MikuApp {
                                 });
                             });
                             ui.add(egui::Label::new(RichText::new(shorten(&s.detail(), 160)).size(11.0).color(theme::muted())).wrap());
-                            if let Some(c) = s.context_tokens {
+                            if let Some(p) = s.context_pct {
+                                ctx_meter(ui, p, 10.0);
+                            } else if let Some(c) = s.context_tokens {
                                 ui.label(RichText::new(format!("ctx {}", fmt_num(c))).size(10.0).color(theme::dim()));
                             }
                         })

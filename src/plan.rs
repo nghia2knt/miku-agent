@@ -68,6 +68,16 @@ pub fn user_statusline() -> Option<String> {
     (!cmd.is_empty()).then_some(cmd)
 }
 
+pub fn context_used(payload: &serde_json::Value) -> Option<u8> {
+    let cw = payload.get("context_window")?;
+    let remaining = cw.get("remaining_percentage").and_then(serde_json::Value::as_f64)?;
+    let total = cw.get("total_tokens").and_then(serde_json::Value::as_f64).unwrap_or(1_000_000.0);
+    let acw = std::env::var("CLAUDE_CODE_AUTO_COMPACT_WINDOW").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+    let buffer = if acw > 0.0 { ((1.0 - acw / total) * 100.0).clamp(0.0, 100.0) } else { 16.5 };
+    let usable = (((remaining - buffer) / (100.0 - buffer)) * 100.0).max(0.0);
+    Some((100.0 - usable).round().clamp(0.0, 100.0) as u8)
+}
+
 pub fn write_script(dir: &Path) -> std::io::Result<PathBuf> {
     let forward = user_statusline().map(|c| format!("printf '%s' \"$in\" | {{ {c}\n}}\n")).unwrap_or_default();
     let script = format!(
@@ -95,6 +105,14 @@ pub fn write_script(dir: &Path) -> std::io::Result<PathBuf> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn context_used_matches_gsd_meter() {
+        assert_eq!(context_used(&json!({"context_window": {"remaining_percentage": 100.0}})), Some(0));
+        assert_eq!(context_used(&json!({"context_window": {"remaining_percentage": 16.5}})), Some(100));
+        assert_eq!(context_used(&json!({"context_window": {"remaining_percentage": 58.25}})), Some(50));
+        assert_eq!(context_used(&json!({})), None);
+    }
 
     #[test]
     fn parses_rate_limits() {

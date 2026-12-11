@@ -13,6 +13,9 @@ avatar_name: Miku
 # Start Ani Agent when you log in to macOS (LaunchAgent in ~/Library/LaunchAgents)
 launch_at_login: true
 
+# Show the real Claude Code terminal inside the chat box instead of the chat view (toggle with >_ in the chat header)
+chat_terminal: false
+
 # How the avatar addresses you (empty = language default: "boss" in English, "anh" in Vietnamese)
 user_title: ''
 

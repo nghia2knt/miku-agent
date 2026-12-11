@@ -23,6 +23,8 @@ Trong ⚙ Cài đặt → 🎛 Chung (áp dụng ngay, lưu vào `config-project
 - **Tên avatar** (`avatar_name`): mặc định `Miku`; hiện trên card, menu, câu thoại.
 - **Khởi động cùng hệ thống** (`launch_at_login`, mặc định bật): tạo/xoá LaunchAgent
   `~/Library/LaunchAgents/dev.mikuagent.desktop.login.plist`.
+- **Chế độ terminal cho khung chat** (`chat_terminal`, mặc định tắt): khung chat hiện terminal thật của
+  Claude Code thay vì giao diện chat; bật tắt trong Cài đặt → Chung hoặc nút `>_` trên đầu khung chat.
 
 Tab 🌐 Ngôn ngữ: dịch từng chuỗi (cột tiếng Anh bên cạnh), lọc chuỗi chưa dịch, **＋ Thêm ngôn ngữ** bằng mã (vd `ja`)
 và tên hiển thị. File nằm ở `~/Library/Application Support/dev.mikuagent.desktop/lang/<mã>.yaml`, sửa tay cũng được:

@@ -382,7 +382,24 @@ fn insert(state: &AppState, sid: &str, kind: Kind, input: Value, req: tiny_http:
     insert_with(state, sid, kind, input, Some(req));
 }
 
+pub fn native_terminal(state: &AppState) -> bool {
+    state.config.lock().unwrap().project.chat_terminal
+}
+
+pub fn clear_all(state: &AppState) {
+    let ids: Vec<u64> = state.asks.lock().unwrap().iter().map(|a| a.id).collect();
+    for id in ids {
+        skip(state, id);
+    }
+}
+
 fn insert_with(state: &AppState, sid: &str, kind: Kind, input: Value, req: Option<tiny_http::Request>) {
+    if native_terminal(state) {
+        if let Some(r) = req {
+            let _ = r.respond(tiny_http::Response::empty(204));
+        }
+        return;
+    }
     let id = state.ask_seq.fetch_add(1, Ordering::SeqCst) + 1;
     let mut asks = state.asks.lock().unwrap();
     for old in asks.iter_mut().filter(|a| a.sid == sid) {

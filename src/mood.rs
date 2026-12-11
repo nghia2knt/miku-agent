@@ -211,6 +211,7 @@ mod tests {
             activity: Some("Edit: src/main.rs".into()),
             notice: None,
             context_tokens: None,
+            context_pct: None,
             tool_count: 0,
             claude_session_id: None,
             transcript_path: None,

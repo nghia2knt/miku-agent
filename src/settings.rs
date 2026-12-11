@@ -298,6 +298,7 @@ impl SettingsUi {
             d.avatar_image = current.avatar_image.clone();
             d.avatar_scale = current.avatar_scale;
             d.launch_at_login = current.launch_at_login;
+            d.chat_terminal = current.chat_terminal;
         }
         let dirty = self.draft.as_ref().map(|d| *d != current).unwrap_or(false);
         ui.add_space(8.0);
@@ -586,6 +587,24 @@ impl SettingsUi {
                     }
                 }
                 ui.label(RichText::new(tr!("set.autostart_hint", path = collapse_home(&crate::autostart::plist_path().to_string_lossy()))).size(10.5).color(theme::dim()));
+            });
+            ui.end_row();
+
+            ui.label(tr!("set.chat"));
+            ui.vertical(|ui| {
+                let mut on = live.chat_terminal;
+                if ui.checkbox(&mut on, tr!("set.chat_terminal")).changed() {
+                    match self.apply_live(state, |p| p.chat_terminal = on) {
+                        Ok(()) => {
+                            if on {
+                                crate::ask::clear_all(state);
+                            }
+                            self.say(if on { tr!("set.chat_terminal_on") } else { tr!("set.chat_terminal_off") }, true);
+                        }
+                        Err(e) => self.say(tr!("set.save_failed", e = e), false),
+                    }
+                }
+                ui.label(RichText::new(tr!("set.chat_terminal_hint")).size(10.5).color(theme::dim()));
             });
             ui.end_row();
         });
