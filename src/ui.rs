@@ -1790,8 +1790,67 @@ impl MikuApp {
         match kind {
             crate::ask::Kind::Questions(qs) => self.draw_questions(ui, id, qs, keys_ready),
             crate::ask::Kind::Permission(p) => self.draw_perm(ui, id, p, keys_ready),
+            crate::ask::Kind::Trust(folder) => self.draw_trust(ui, id, &folder, keys_ready),
         }
         true
+    }
+
+    fn draw_trust(&mut self, ui: &mut egui::Ui, id: u64, folder: &str, keys_ready: bool) {
+        if let Some(f) = ui.memory(|m| m.focused()) {
+            ui.memory_mut(|m| m.surrender_focus(f));
+        }
+        let mut choice: Option<bool> = None;
+        let mut skip = false;
+        if keys_ready {
+            let (k1, k2) = ui.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::Num1), i.consume_key(Modifiers::NONE, Key::Num2)));
+            if k1 {
+                choice = Some(true);
+            } else if k2 {
+                choice = Some(false);
+            }
+        }
+        Frame::new()
+            .fill(theme::waiting().gamma_multiply(0.07))
+            .stroke(Stroke::new(1.0, theme::waiting().gamma_multiply(0.6)))
+            .corner_radius(8)
+            .inner_margin(Margin::same(10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new(format!("📁 {}", tr!("trust.title"))).strong().size(13.0).color(theme::waiting()));
+                ui.add_space(4.0);
+                Frame::new().fill(Color32::from_black_alpha(90)).corner_radius(5).inner_margin(Margin::same(6)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add(egui::Label::new(RichText::new(home(folder)).font(FontId::monospace(11.5)).color(theme::text())).wrap());
+                });
+                ui.add_space(3.0);
+                ui.add(egui::Label::new(RichText::new(tr!("trust.body")).size(11.0).color(theme::muted())).wrap());
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    let yes = egui::Button::new(RichText::new(format!("1  {}", tr!("trust.yes"))).color(theme::on_accent()).strong()).fill(theme::accent());
+                    if ui.add(yes).clicked() {
+                        choice = Some(true);
+                    }
+                    if ui.add(egui::Button::new(RichText::new(format!("2  {}", tr!("trust.no"))).color(theme::alert()))).clicked() {
+                        choice = Some(false);
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(tr!("trust.keys")).size(9.5).color(theme::muted()));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.small_button(tr!("ask.terminal")).clicked() {
+                            skip = true;
+                        }
+                    });
+                });
+            });
+        if let Some(yes) = choice {
+            if let Err(e) = crate::ask::answer_trust(&self.state, id, yes) {
+                self.err(e);
+                crate::ask::dismiss_trust(&self.state, id);
+            }
+        } else if skip {
+            crate::ask::dismiss_trust(&self.state, id);
+        }
     }
 
     fn draw_perm(&mut self, ui: &mut egui::Ui, id: u64, p: crate::ask::Perm, keys_ready: bool) {

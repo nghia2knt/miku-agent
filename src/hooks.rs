@@ -284,6 +284,7 @@ fn check_screens(state: &Arc<AppState>) -> bool {
         .list()
         .into_iter()
         .filter(|s| s.screen_prompt || matches!(s.status, Status::Starting | Status::Working))
+        .filter(|s| s.screen_prompt || crate::ask::pending(state, &s.id).is_none())
         .collect();
     for s in candidates {
         let text = screen_text(state, &s.id).unwrap_or_default();
@@ -291,6 +292,11 @@ fn check_screens(state: &Arc<AppState>) -> bool {
             (s.status == Status::Starting && now_ms() - s.started_at > START_TIMEOUT_MS)
                 .then(|| tr!("hook.not_ready"))
         });
+        if crate::ask::is_trust_dialog(&text) {
+            crate::ask::push_trust(state, &s.id, &s.cwd);
+        } else {
+            crate::ask::drop_trust(state, &s.id);
+        }
         match (detected, s.screen_prompt) {
             (Some(msg), false) => {
                 state.update(&s.id, |x| {

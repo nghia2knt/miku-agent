@@ -30,6 +30,7 @@ pub struct Perm {
 pub enum Kind {
     Questions(Vec<Question>),
     Permission(Perm),
+    Trust(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -304,7 +305,84 @@ pub fn push_perm(state: &AppState, sid: &str, payload: &Value, req: tiny_http::R
     insert(state, sid, Kind::Permission(perm), input, req);
 }
 
+pub fn is_trust_dialog(screen: &str) -> bool {
+    let t = screen.to_lowercase();
+    t.contains("do you trust") || t.contains("trust the files") || t.contains("trust this folder")
+}
+
+static TRUST_DISMISSED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+pub fn dismiss_trust(state: &AppState, id: u64) {
+    if let Some(a) = take(state, id) {
+        TRUST_DISMISSED.lock().unwrap().push(a.sid);
+    }
+    state.notify();
+}
+
+pub fn push_trust(state: &AppState, sid: &str, folder: &str) {
+    if TRUST_DISMISSED.lock().unwrap().iter().any(|s| s == sid) {
+        return;
+    }
+    if state.asks.lock().unwrap().iter().any(|a| a.sid == sid && matches!(a.kind, Kind::Trust(_))) {
+        return;
+    }
+    insert_with(state, sid, Kind::Trust(folder.to_string()), Value::Null, None);
+}
+
+pub fn drop_trust(state: &AppState, sid: &str) {
+    TRUST_DISMISSED.lock().unwrap().retain(|s| s != sid);
+    let mut asks = state.asks.lock().unwrap();
+    let before = asks.len();
+    asks.retain(|a| !(a.sid == sid && matches!(a.kind, Kind::Trust(_))));
+    let changed = asks.len() != before;
+    drop(asks);
+    if changed {
+        state.notify();
+    }
+}
+
+pub fn trust_keys(screen: &str, yes: bool) -> Option<Vec<&'static [u8]>> {
+    let lines: Vec<String> = screen.lines().map(|l| l.trim().to_lowercase()).collect();
+    let opts: Vec<&String> = lines
+        .iter()
+        .filter(|l| {
+            let body = l.trim_start_matches(['❯', '>', ' ']).trim_start_matches(|c: char| c.is_ascii_digit() || c == '.').trim();
+            body.starts_with("yes") || body.starts_with("no")
+        })
+        .collect();
+    let cur = opts.iter().position(|l| l.starts_with('❯') || l.starts_with('>'))?;
+    let want = opts.iter().position(|l| {
+        let body = l.trim_start_matches(['❯', '>', ' ']).trim_start_matches(|c: char| c.is_ascii_digit() || c == '.').trim();
+        if yes { body.starts_with("yes") } else { body.starts_with("no") }
+    })?;
+    let mut keys: Vec<&'static [u8]> = vec![];
+    let step: &'static [u8] = if want > cur { b"\x1b[B" } else { b"\x1b[A" };
+    keys.extend(std::iter::repeat_n(step, want.abs_diff(cur)));
+    keys.push(b"\r");
+    Some(keys)
+}
+
+pub fn answer_trust(state: &std::sync::Arc<AppState>, id: u64, yes: bool) -> Result<(), String> {
+    let sid = state.asks.lock().unwrap().iter().find(|a| a.id == id).map(|a| a.sid.clone()).ok_or("gone")?;
+    let screen = crate::sessions::screen_text(state, &sid).unwrap_or_default();
+    let keys = trust_keys(&screen, yes).ok_or_else(|| "trust menu not found".to_string())?;
+    take(state, id);
+    state.notify();
+    let st = state.clone();
+    std::thread::spawn(move || {
+        for k in keys {
+            let _ = crate::sessions::write(&st, &sid, k);
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
+    });
+    Ok(())
+}
+
 fn insert(state: &AppState, sid: &str, kind: Kind, input: Value, req: tiny_http::Request) {
+    insert_with(state, sid, kind, input, Some(req));
+}
+
+fn insert_with(state: &AppState, sid: &str, kind: Kind, input: Value, req: Option<tiny_http::Request>) {
     let id = state.ask_seq.fetch_add(1, Ordering::SeqCst) + 1;
     let mut asks = state.asks.lock().unwrap();
     for old in asks.iter_mut().filter(|a| a.sid == sid) {
@@ -313,7 +391,7 @@ fn insert(state: &AppState, sid: &str, kind: Kind, input: Value, req: tiny_http:
         }
     }
     asks.retain(|a| a.sid != sid);
-    asks.push(Ask { id, sid: sid.to_string(), kind, input, req: Some(req), dialog_seen: false, gone_at: None });
+    asks.push(Ask { id, sid: sid.to_string(), kind, input, req, dialog_seen: false, gone_at: None });
     drop(asks);
     state.notify();
 }
@@ -332,8 +410,19 @@ fn take(state: &AppState, id: u64) -> Option<Ask> {
     Some(asks.remove(i))
 }
 
+fn resume(state: &AppState, sid: &str) {
+    state.update(sid, |s| {
+        if s.status == crate::sessions::Status::NeedsInput && !s.screen_prompt {
+            s.status = crate::sessions::Status::Working;
+            s.unseen = false;
+            s.notice = None;
+        }
+    });
+}
+
 fn respond_json(state: &AppState, id: u64, body: impl FnOnce(&Ask) -> Option<Value>) {
     if let Some(mut a) = take(state, id) {
+        resume(state, &a.sid);
         if let Some(r) = a.req.take() {
             match body(&a) {
                 Some(v) => {
@@ -356,7 +445,7 @@ pub fn answer(state: &AppState, id: u64, answers: Map<String, Value>) {
 pub fn decide(state: &AppState, id: u64, decision: Decision) {
     respond_json(state, id, |a| match &a.kind {
         Kind::Permission(p) => Some(perm_reply(&a.input, p, &decision)),
-        Kind::Questions(_) => None,
+        _ => None,
     });
 }
 
@@ -379,6 +468,7 @@ pub fn drop_tool(state: &AppState, sid: &str, tool: &str) {
         .filter(|a| match &a.kind {
             Kind::Permission(p) => p.tool == tool,
             Kind::Questions(_) => tool == "AskUserQuestion",
+            Kind::Trust(_) => false,
         })
         .map(|a| a.id)
         .collect();
@@ -396,7 +486,7 @@ pub fn shows_dialog(screen: &str) -> bool {
 pub fn watch_terminal(state: &AppState) {
     let pending: Vec<(u64, String)> =
         state.asks.lock().unwrap().iter().filter(|a| matches!(a.kind, Kind::Permission(_))).map(|a| (a.id, a.sid.clone())).collect();
-    let mut gone = vec![];
+    let mut gone: Vec<(u64, String)> = vec![];
     for (id, sid) in pending {
         let Some(text) = crate::sessions::screen_text(state, &sid) else { continue };
         let shown = shows_dialog(&text);
@@ -408,11 +498,12 @@ pub fn watch_terminal(state: &AppState) {
         } else if a.dialog_seen {
             let at = *a.gone_at.get_or_insert_with(std::time::Instant::now);
             if at.elapsed() > std::time::Duration::from_millis(700) {
-                gone.push(id);
+                gone.push((id, sid.clone()));
             }
         }
     }
-    for id in gone {
+    for (id, sid) in gone {
+        resume(state, &sid);
         skip(state, id);
     }
 }
@@ -524,6 +615,18 @@ mod tests {
     fn detects_permission_dialog() {
         assert!(shows_dialog("Bash command\n  rm x\nDo you want to proceed?\n❯ 1. Yes\n  2. No\nEsc to cancel"));
         assert!(!shows_dialog("⏺ Done.\n> "));
+    }
+
+    #[test]
+    fn trust_menu_keys() {
+        let new_style = "Accessing workspace:\n /tmp/x\n ❯ No, exit\n   Yes, I trust this folder\n enter to confirm · esc to cancel";
+        assert!(is_trust_dialog(new_style));
+        assert_eq!(trust_keys(new_style, true).unwrap(), vec![&b"\x1b[B"[..], &b"\r"[..]]);
+        assert_eq!(trust_keys(new_style, false).unwrap(), vec![&b"\r"[..]]);
+        let old_style = "Do you trust the files in this folder?\n ❯ 1. Yes, proceed\n   2. No, exit";
+        assert_eq!(trust_keys(old_style, true).unwrap(), vec![&b"\r"[..]]);
+        assert_eq!(trust_keys(old_style, false).unwrap(), vec![&b"\x1b[B"[..], &b"\r"[..]]);
+        assert!(trust_keys("nothing here", true).is_none());
     }
 
     #[test]
