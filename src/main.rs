@@ -101,6 +101,7 @@ fn main() -> eframe::Result {
     if let Err(e) = hooks::start_server(state.clone()) {
         eprintln!("cannot start hook server: {e}");
     }
+    sessions::restore(&state);
     hooks::start_watcher(state.clone());
 
     let scale = state.config.lock().unwrap().avatar_scale as f32;

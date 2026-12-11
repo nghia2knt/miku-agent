@@ -1,6 +1,7 @@
 use crate::config::Config;
 use crate::feed::{finish, parse_line, Event, ToolCall};
 use crate::usage::{UsageReport, UsageScanner};
+use serde::{Deserialize, Serialize};
 use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -123,7 +124,21 @@ pub struct AppState {
     pub usage: Mutex<Option<UsageReport>>,
     pub say: Mutex<Option<Say>>,
     pub plan: Mutex<Option<crate::plan::PlanUsage>>,
+    pub sessions_path: PathBuf,
+    saved: Mutex<String>,
     waker: Mutex<Option<Waker>>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct SavedSession {
+    pub name: String,
+    pub cwd: String,
+    #[serde(default)]
+    pub claude_session_id: Option<String>,
+    #[serde(default)]
+    pub transcript_path: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
 }
 
 pub fn now_ms() -> i64 {
@@ -154,6 +169,8 @@ impl AppState {
             usage: Mutex::new(None),
             say: Mutex::new(None),
             plan: Mutex::new(crate::plan::load(&dir)),
+            sessions_path: dir.join("sessions.json"),
+            saved: Mutex::new(String::new()),
             waker: Mutex::new(None),
         })
     }
@@ -184,6 +201,30 @@ impl AppState {
         let s = sessions.iter_mut().find(|s| s.info.id == id)?;
         f(&mut s.info);
         Some(s.info.clone())
+    }
+
+    pub fn persist_sessions(&self) {
+        let list: Vec<SavedSession> = self
+            .list()
+            .into_iter()
+            .map(|s| SavedSession { name: s.name, cwd: s.cwd, claude_session_id: s.claude_session_id, transcript_path: s.transcript_path, title: s.title })
+            .collect();
+        let Ok(body) = serde_json::to_string_pretty(&list) else { return };
+        let mut saved = self.saved.lock().unwrap();
+        if *saved == body {
+            return;
+        }
+        if let Some(dir) = self.sessions_path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let tmp = self.sessions_path.with_extension("json.tmp");
+        if std::fs::write(&tmp, &body).is_ok() && std::fs::rename(&tmp, &self.sessions_path).is_ok() {
+            *saved = body;
+        }
+    }
+
+    pub fn load_saved_sessions(&self) -> Vec<SavedSession> {
+        std::fs::read_to_string(&self.sessions_path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
     }
 
     pub fn save_config(&self) {
@@ -233,12 +274,17 @@ impl AppState {
     pub fn rename(&self, id: &str, name: &str) {
         if !name.trim().is_empty() {
             self.update(id, |s| s.name = name.trim().to_string());
+            self.persist_sessions();
             self.notify();
         }
     }
 }
 
 pub fn spawn(state: &Arc<AppState>, cwd: String, name: Option<String>) -> Result<String, String> {
+    spawn_with(state, cwd, name, None)
+}
+
+fn spawn_with(state: &Arc<AppState>, cwd: String, name: Option<String>, resume: Option<&SavedSession>) -> Result<String, String> {
     let cwd_path = Path::new(&cwd);
     if !cwd_path.is_dir() {
         return Err(format!("Thư mục không tồn tại: {cwd}"));
@@ -255,7 +301,10 @@ pub fn spawn(state: &Arc<AppState>, cwd: String, name: Option<String>) -> Result
 
     let id = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
-    let script = format!("exec {claude_cmd} --settings {}", shell_quote(&state.settings_path.to_string_lossy()));
+    let mut script = format!("exec {claude_cmd} --settings {}", shell_quote(&state.settings_path.to_string_lossy()));
+    if let Some(csid) = resume.and_then(|r| r.claude_session_id.as_deref()) {
+        script.push_str(&format!(" --resume {}", shell_quote(csid)));
+    }
     let mut cmd = CommandBuilder::new(&shell);
     cmd.args(["-l", "-i", "-c", &script]);
     cmd.cwd(&cwd);
@@ -287,15 +336,15 @@ pub fn spawn(state: &Arc<AppState>, cwd: String, name: Option<String>) -> Result
         cwd: cwd.clone(),
         status: Status::Starting,
         unseen: false,
-        title: None,
+        title: resume.and_then(|r| r.title.clone()),
         last_prompt: None,
         last_message: None,
         activity: Some("Đang khởi động Claude…".into()),
         notice: None,
         context_tokens: None,
         tool_count: 0,
-        claude_session_id: None,
-        transcript_path: None,
+        claude_session_id: resume.and_then(|r| r.claude_session_id.clone()),
+        transcript_path: resume.and_then(|r| r.transcript_path.clone()).filter(|p| Path::new(p).is_file()),
         started_at: now_ms(),
         turn_started_at: None,
         last_turn_ms: None,
@@ -318,6 +367,7 @@ pub fn spawn(state: &Arc<AppState>, cwd: String, name: Option<String>) -> Result
     });
     state.config.lock().unwrap().push_recent_dir(&cwd);
     state.save_config();
+    state.persist_sessions();
 
     let st = state.clone();
     std::thread::spawn(move || {
@@ -382,7 +432,18 @@ pub fn close(state: &AppState, id: &str) {
     if let Some(mut s) = removed {
         let _ = s.killer.kill();
     }
+    state.persist_sessions();
     state.notify();
+}
+
+pub fn restore(state: &Arc<AppState>) {
+    for saved in state.load_saved_sessions() {
+        let resume = saved.claude_session_id.is_some().then_some(&saved);
+        if let Err(e) = spawn_with(state, saved.cwd.clone(), Some(saved.name.clone()), resume) {
+            eprintln!("cannot restore session {}: {e}", saved.name);
+        }
+    }
+    state.persist_sessions();
 }
 
 pub fn kill_all(state: &AppState) {

@@ -403,10 +403,14 @@ impl MikuApp {
                     other: false,
                 })
                 .collect(),
-            "free" => vec![
-                PickItem { label: "💬 Workspace tự do".into(), sub: self.state.config.lock().unwrap().project.workspace.clone(), path: crate::projects::workspace(&self.state).ok(), other: false },
-                PickItem { label: "📁 Thư mục khác…".into(), sub: "⌘⇧O · chọn bằng Finder".into(), path: None, other: true },
-            ],
+            "free" => {
+                let sub = self.state.config.lock().unwrap().project.workspace.clone();
+                let path = crate::projects::workspace(&self.state).ok();
+                vec![
+                    PickItem { label: "💬 Workspace tự do".into(), sub, path, other: false },
+                    PickItem { label: "📁 Thư mục khác…".into(), sub: "⌘⇧O · chọn bằng Finder".into(), path: None, other: true },
+                ]
+            }
             key => {
                 let Some(g) = self.projects.iter().find(|g| g.0 == key) else { return vec![] };
                 let mut v: Vec<PickItem> = g
@@ -582,6 +586,7 @@ impl MikuApp {
                     self.open_picker(None);
                 }
                 Cmd::Quit => {
+                    self.state.persist_sessions();
                     sessions::kill_all(&self.state);
                     self.state.save_config();
                     std::process::exit(0);

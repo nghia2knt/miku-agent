@@ -328,6 +328,7 @@ pub fn start_watcher(state: Arc<AppState>) {
             }
             if tick % 3 == 0 {
                 changed |= check_transcripts(&state);
+                state.persist_sessions();
             }
             if tick % 20 == 1 {
                 let report = state.scanner.lock().unwrap().scan();
